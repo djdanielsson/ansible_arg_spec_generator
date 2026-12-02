@@ -1,6 +1,7 @@
 name: Update Python Version Support
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
 
 on:
   schedule:
@@ -27,7 +28,7 @@ jobs:
         
     - name: Install dependencies
       run: |
-        pip install requests
+        pip install requests packaging
         
     - name: Check for new Python versions
       id: check-versions
@@ -35,21 +36,26 @@ jobs:
         # Use our unified Python version management script
         echo "🔍 Checking for Python version updates..."
         python3 scripts/check_python_versions.py --dry-run > update_preview.txt 2>&1
-        
-        # Check if updates are needed
-        if python3 scripts/check_python_versions.py --check-only | grep -q "New versions that could be added"; then
-          echo "🆕 Updates available - applying them..."
-          python3 scripts/check_python_versions.py
-          
-          # Get the list of new versions for the PR
-          NEW_VERSIONS=$(python3 scripts/check_python_versions.py --check-only | grep "New versions" | cut -d: -f2 | tr -d '[],' | tr ' ' ',')
-          
-          echo "has_updates=true" >> $GITHUB_OUTPUT
-          echo "new_versions=$NEW_VERSIONS" >> $GITHUB_OUTPUT
-        else
+        cat update_preview.txt
+
+        # --check-only exits non-zero when pyproject.toml needs updating.
+        if python3 scripts/check_python_versions.py --check-only; then
           echo "✅ No updates needed"
-          echo "has_updates=false" >> $GITHUB_OUTPUT
+          echo "has_updates=false" >> "$GITHUB_OUTPUT"
+          exit 0
         fi
+
+        echo "🆕 Updates available - applying them..."
+        UPDATE_OUTPUT=$(python3 scripts/check_python_versions.py)
+        echo "$UPDATE_OUTPUT"
+
+        # Get the list of new versions for the PR (e.g. "3.16,3.17")
+        NEW_VERSIONS=$(echo "$UPDATE_OUTPUT" \
+          | sed -n 's/.*Versions to add: \[\(.*\)\]/\1/p' \
+          | tr -d " '")
+
+        echo "has_updates=true" >> "$GITHUB_OUTPUT"
+        echo "new_versions=$NEW_VERSIONS" >> "$GITHUB_OUTPUT"
         
     - name: Create Pull Request
       if: steps.check-versions.outputs.has_updates == 'true'
