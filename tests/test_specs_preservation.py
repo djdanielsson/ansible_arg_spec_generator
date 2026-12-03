@@ -136,3 +136,71 @@ class TestExistingSpecsPreservation:
         first = yaml.safe_load(first_yaml)
         second = yaml.safe_load(second_yaml)
         assert first == second
+
+
+@pytest.mark.parametrize(
+    "source_name, output_name",
+    [
+        ("argument_specs.yml", "argument_specs.yml"),
+        ("argument_specs.yaml", "argument_specs.yaml"),
+        ("main.yml", "argument_specs.yml"),
+    ],
+)
+def test_regeneration_keeps_aliases_optional_fields_and_curated_entry_points(
+    tmp_path, source_name, output_name
+):
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    (tasks / "main.yml").write_text("- import_tasks: alternate.yml\n")
+    (tasks / "alternate.yml").write_text('- debug:\n    msg: "{{ current_name }}"\n')
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    entries = {
+        "main": {
+            "options": {
+                "current_name": {
+                    "type": "str",
+                    "required": False,
+                    "aliases": ["old_name"],
+                }
+            }
+        },
+        "alternate": {
+            "short_description": "A public tasks_from entry point",
+            "options": {"current_name": {"type": "str", "choices": ["allowed"]}},
+        },
+    }
+    source = meta / source_name
+    original = yaml.safe_dump({"argument_specs": entries})
+    source.write_text(original)
+
+    output = meta / output_name
+    for _ in range(2):
+        ArgumentSpecsGenerator(backup=False).process_single_role(str(tmp_path))
+        generated = yaml.safe_load(output.read_text())["argument_specs"]
+        assert generated["main"]["options"]["current_name"]["required"] is False
+        assert generated["main"]["options"]["current_name"]["aliases"] == ["old_name"]
+        assert generated["alternate"] == entries["alternate"]
+    if source_name == "main.yml":
+        assert source.read_text() == original
+    if source_name == "argument_specs.yaml":
+        assert not (meta / "argument_specs.yml").exists()
+
+
+def test_regeneration_removes_previous_secret_default_and_description_suffix(tmp_path):
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    specs = meta / "argument_specs.yml"
+    specs.write_text("""argument_specs:
+  main:
+    options:
+      app_value:
+        type: str
+        no_log: true
+        default: dummy-review-secret
+        description: "Protected value (default: 'dummy-review-secret') (defined in vars)"
+""")
+    ArgumentSpecsGenerator(backup=False).process_single_role(str(tmp_path))
+    generated = specs.read_text()
+    assert "dummy-review-secret" not in generated
+    assert "Protected value (defined in vars)" in generated

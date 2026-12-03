@@ -2,9 +2,102 @@
 Data models: ArgumentType enum, ArgumentSpec and EntryPointSpec dataclasses.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
+
+from ._constants import _SECRET_NAME_MARKERS
+from ._role_yaml import contains_vault
+
+OPTION_FIELDS = {
+    "description",
+    "type",
+    "required",
+    "default",
+    "choices",
+    "elements",
+    "options",
+    "version_added",
+    "no_log",
+}
+ENTRY_FIELDS = {
+    "short_description",
+    "description",
+    "author",
+    "options",
+    "required_if",
+    "required_one_of",
+    "mutually_exclusive",
+    "required_together",
+}
+
+
+def is_secret_name(name):
+    return isinstance(name, str) and any(
+        marker in name.lower() for marker in _SECRET_NAME_MARKERS
+    )
+
+
+def redact_default_description(description, value):
+    """Remove the previous generator's literal default suffix."""
+    if isinstance(description, str) and isinstance(value, (str, int, float)):
+        literal = f"'{value}'" if isinstance(value, str) else str(value)
+        return description.replace(f" (default: {literal})", "")
+    return description
+
+
+def contains_secret_fields(value, options=None, seen=None):
+    """Detect sensitive values inside a list or mapping default."""
+    if not isinstance(value, (dict, list)):
+        return False
+    if seen is None:
+        seen = set()
+    identity = id(value), id(options)
+    if identity in seen:
+        return False
+    seen.add(identity)
+    if isinstance(value, list):
+        return any(contains_secret_fields(item, options, seen) for item in value)
+    for name, child in value.items():
+        option = options.get(name) if isinstance(options, dict) else None
+        if isinstance(option, ArgumentSpec):
+            no_log, nested = option.no_log, option.options
+        elif isinstance(option, dict):
+            no_log, nested = option.get("no_log"), option.get("options")
+        else:
+            no_log, nested = None, None
+        if (
+            is_secret_name(name)
+            or no_log is True
+            or contains_secret_fields(child, nested, seen)
+        ):
+            return True
+    return False
+
+
+def _serialize_nested_options(options):
+    result = {}
+    for name, option in options.items():
+        if isinstance(option, ArgumentSpec):
+            option = option.to_dict()
+        elif isinstance(option, dict):
+            option = dict(option)
+            secret = is_secret_name(name) or option.get("no_log") is True
+            default = option.get("default")
+            if (
+                secret
+                or contains_vault(default)
+                or contains_secret_fields(default, option.get("options"))
+            ):
+                default = option.pop("default", None)
+                if "description" in option:
+                    option["description"] = redact_default_description(
+                        option["description"], default
+                    )
+            if isinstance(option.get("options"), dict):
+                option["options"] = _serialize_nested_options(option["options"])
+        result[name] = option
+    return result
 
 
 class ArgumentType(Enum):
@@ -34,35 +127,50 @@ class ArgumentSpec:
     options: Optional[Dict[str, Any]] = None
     version_added: Optional[str] = None
     no_log: Optional[bool] = None
+    required_explicit: bool = False
+    extra_fields: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary format for YAML output"""
-        result = {}
+        result = dict(self.extra_fields)
+        secret = is_secret_name(self.name) or self.no_log is True
+        description = (
+            redact_default_description(self.description, self.default)
+            if secret
+            else self.description
+        )
 
-        if self.description:
-            result["description"] = self.description
+        if description:
+            result["description"] = description
 
         result["type"] = self.type
 
-        if self.required:
+        if self.required or self.required_explicit:
             result["required"] = self.required
 
-        if self.default is not None:
+        if (
+            self.default is not None
+            and not secret
+            and not contains_vault(self.default)
+            and not contains_secret_fields(self.default, self.options)
+        ):
             result["default"] = self.default
 
-        if self.choices:
+        if self.choices is not None:
             result["choices"] = self.choices
 
         if self.elements:
             result["elements"] = self.elements
 
         if self.options:
-            result["options"] = self.options
+            result["options"] = _serialize_nested_options(self.options)
 
         if self.version_added:
             result["version_added"] = self.version_added
 
-        if self.no_log:
+        if self.no_log is not None:
+            result["no_log"] = self.no_log
+        elif secret:
             result["no_log"] = True
 
         return result
@@ -84,6 +192,12 @@ class ArgumentSpec:
             options=data.get("options"),
             version_added=data.get("version_added"),
             no_log=data.get("no_log"),
+            required_explicit="required" in data,
+            extra_fields={
+                key: value
+                for key, value in data.items()
+                if key not in OPTION_FIELDS and key != "_existing"
+            },
         )
 
 
@@ -100,6 +214,7 @@ class EntryPointSpec:
     required_one_of: List[List[str]] = None
     mutually_exclusive: List[List[str]] = None
     required_together: List[List[str]] = None
+    extra_fields: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
         if self.description is None:
@@ -133,11 +248,14 @@ class EntryPointSpec:
             required_one_of=data.get("required_one_of"),
             mutually_exclusive=data.get("mutually_exclusive"),
             required_together=data.get("required_together"),
+            extra_fields={
+                key: value for key, value in data.items() if key not in ENTRY_FIELDS
+            },
         )
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary format for YAML output"""
-        result = {}
+        result = dict(self.extra_fields)
 
         if self.short_description:
             result["short_description"] = self.short_description
@@ -149,7 +267,9 @@ class EntryPointSpec:
                 result["description"] = [self.description]
 
         if self.author:
-            result["author"] = list(self.author)
+            result["author"] = (
+                list(self.author) if isinstance(self.author, list) else [self.author]
+            )
 
         if self.options:
             result["options"] = {

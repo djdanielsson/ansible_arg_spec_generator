@@ -28,94 +28,49 @@ jobs:
         python -m pip install --upgrade pip
         pip install -e ".[test]"
 
-    - name: Get changed files
-      id: changed-files
+    - name: Analyze changed Python files
+      env:
+        BASE_REF: ${{ github.base_ref }}
+      shell: bash
       run: |
-        # Get list of changed Python files
-        CHANGED_PY_FILES=$(git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -E '\.py$' | grep -v '__pycache__' | grep -v '\.pyc' || echo "")
-        
-        echo "Changed Python files:"
-        echo "$CHANGED_PY_FILES"
-        
-        # Save to output
-        echo "changed_files<<EOF" >> $GITHUB_OUTPUT
-        echo "$CHANGED_PY_FILES" >> $GITHUB_OUTPUT
-        echo "EOF" >> $GITHUB_OUTPUT
+        base="origin/${BASE_REF}...HEAD"
+        changed_files=$(mktemp)
+        trap 'rm -f "$changed_files"' EXIT
+        git diff --name-only -z "$base" -- '*.py' > "$changed_files"
 
-    - name: Check if main module was changed
-      id: check-main-changed
-      run: |
-        CHANGED_FILES="${{ steps.changed-files.outputs.changed_files }}"
-        
-        if echo "$CHANGED_FILES" | grep -q "generate_argument_specs/"; then
-          echo "main_changed=true" >> $GITHUB_OUTPUT
-          echo "📝 Main module was changed - checking for corresponding test updates"
-        else
-          echo "main_changed=false" >> $GITHUB_OUTPUT
-          echo "ℹ️  Main module unchanged"
-        fi
+        main_changed=false
+        tests_changed=false
+        while IFS= read -r -d '' file; do
+          case "$file" in
+            */__pycache__/*|__pycache__/*) continue ;;
+            generate_argument_specs/*) main_changed=true ;;
+            tests/*) tests_changed=true; continue ;;
+          esac
 
-    - name: Check if tests were updated when main code changed
-      if: steps.check-main-changed.outputs.main_changed == 'true'
-      run: |
-        CHANGED_FILES="${{ steps.changed-files.outputs.changed_files }}"
-        
-        # Check if any test files were also changed
-        if echo "$CHANGED_FILES" | grep -q "tests/"; then
-          echo "✅ Tests were updated along with main code changes"
-        else
-          echo "⚠️  WARNING: Main code was changed but no tests were updated"
-          echo "Consider adding or updating tests for your changes"
-          echo ""
-          echo "Guidelines:"
-          echo "- Add tests for new functions/classes"
-          echo "- Update tests for modified functionality" 
-          echo "- Add edge case tests for bug fixes"
-          echo ""
-          echo "This is a warning, not a failure, but tests are strongly recommended!"
-        fi
+          [[ -f "$file" ]] || continue
+          printf 'Analyzing %q\n' "$file"
 
-    - name: Analyze code complexity of changes
-      run: |
-        CHANGED_FILES="${{ steps.changed-files.outputs.changed_files }}"
-        
-        if [ -n "$CHANGED_FILES" ]; then
-          echo "📊 Analyzing changed code complexity..."
-          
-          for file in $CHANGED_FILES; do
-            if [ -f "$file" ] && [[ "$file" == *.py ]] && [[ "$file" != tests/* ]]; then
-              echo ""
-              echo "📄 Analyzing: $file"
-              
-              # Count lines of code added/modified
-              LINES_ADDED=$(git diff --numstat origin/${{ github.base_ref }}...HEAD "$file" | awk '{print $1}' || echo "0")
-              LINES_REMOVED=$(git diff --numstat origin/${{ github.base_ref }}...HEAD "$file" | awk '{print $2}' || echo "0")
-              
-              echo "   Lines added: $LINES_ADDED"
-              echo "   Lines removed: $LINES_REMOVED"
-              
-              if [ "$LINES_ADDED" -gt 50 ]; then
-                echo "   ⚠️  Significant changes detected (>50 lines added)"
-                echo "   Consider adding comprehensive tests for this change"
-              fi
-              
-              # Check for new class or function definitions
-              NEW_FUNCTIONS=$(git diff origin/${{ github.base_ref }}...HEAD "$file" | grep "^+.*def " | wc -l || echo "0")
-              NEW_CLASSES=$(git diff origin/${{ github.base_ref }}...HEAD "$file" | grep "^+.*class " | wc -l || echo "0")
-              
-              if [ "$NEW_FUNCTIONS" -gt 0 ]; then
-                echo "   🔧 New functions detected: $NEW_FUNCTIONS"
-                echo "   Recommended: Add unit tests for new functions"
-              fi
-              
-              if [ "$NEW_CLASSES" -gt 0 ]; then
-                echo "   📦 New classes detected: $NEW_CLASSES"
-                echo "   Recommended: Add comprehensive tests for new classes"
-              fi
-            fi
-          done
+          LINES_ADDED=$(git diff --numstat "$base" -- ":(literal)$file" | awk 'NR == 1 { print $1 }')
+          if [[ "$LINES_ADDED" =~ ^[0-9]+$ ]] && [ "$LINES_ADDED" -gt 50 ]; then
+            echo "Significant changes detected. Consider adding comprehensive tests."
+          fi
+
+          git diff "$base" -- ":(literal)$file" | awk '
+            /^\+.*def / { functions++ }
+            /^\+.*class / { classes++ }
+            END {
+              if (functions) print functions, "new functions. Consider adding unit tests."
+              if (classes) print classes, "new classes. Consider adding tests for them."
+            }
+          '
+        done < "$changed_files"
+
+        if $main_changed && ! $tests_changed; then
+          echo "WARNING: Main code was changed but no tests were updated."
+        elif $main_changed; then
+          echo "Tests were updated along with main code changes."
         else
-          echo "ℹ️  No Python files changed in this PR"
+          echo "Main module unchanged."
         fi
 
     - name: Run tests on changed code

@@ -18,8 +18,20 @@ from ._exceptions import (
     RoleNotFoundError,
     ValidationError,
 )
-from ._models import ArgumentSpec, ArgumentType, EntryPointSpec
+from ._models import (
+    ENTRY_FIELDS,
+    OPTION_FIELDS,
+    ArgumentSpec,
+    ArgumentType,
+    EntryPointSpec,
+)
 from ._jinja_analysis import VariableUsage
+from ._role_yaml import (
+    contains_vault,
+    dedicated_specs_path,
+    find_role_file,
+    load_role_yaml,
+)
 from ._task_analysis import TaskAnalyzer, include_target, task_file_key, walk_tasks
 from ._type_inference import TypeInferenceMixin
 from ._variable_extraction import VariableExtractionMixin
@@ -45,6 +57,7 @@ class ArgumentSpecsGenerator(
         self.entry_points: Dict[str, EntryPointSpec] = {}
         self.collection_mode = collection_mode
         self.processed_roles: List[str] = []
+        self._role_specs: Dict[str, str] = {}
         self.variable_context: Dict[str, Dict[str, Any]] = {}
         self.verbosity = verbosity
         self.dry_run = dry_run
@@ -138,7 +151,7 @@ class ArgumentSpecsGenerator(
                 content = f.read()
                 if not content.strip():
                     return {}
-                return yaml.safe_load(content)
+                return load_role_yaml(content)
         except yaml.YAMLError as e:
             self.log_error(f"Invalid YAML in {file_path}: {e}")
             return None
@@ -224,22 +237,15 @@ class ArgumentSpecsGenerator(
         known_value = self._lookup_known_value(var_name, analysis)
 
         # Prefer curated existing fields when present
-        if existing_opt.get("_existing") and existing_opt.get("type"):
+        if existing_opt.get("_existing"):
             version_added = existing_opt.get("version_added")
             no_log = existing_opt.get("no_log")
             if no_log is None and self._should_no_log(var_name):
                 no_log = True
             return ArgumentSpec(
                 name=var_name,
-                type=existing_opt.get("type", "raw"),
-                required=existing_opt.get(
-                    "required",
-                    not (
-                        in_defaults
-                        or in_vars
-                        or var_name in analysis.get("optional_vars", set())
-                    ),
-                ),
+                type=existing_opt.get("type", "str"),
+                required=existing_opt.get("required", False),
                 default=(
                     analysis["defaults"][var_name]
                     if in_defaults
@@ -299,7 +305,8 @@ class ArgumentSpecsGenerator(
             name=var_name,
             type=existing_opt.get("type", "raw"),
             required=existing_opt.get(
-                "required", var_name not in analysis.get("optional_vars", set())
+                "required",
+                not (in_vars or var_name in analysis.get("optional_vars", set())),
             ),
             default=existing_opt.get("default"),
             choices=existing_opt.get("choices"),
@@ -396,13 +403,13 @@ class ArgumentSpecsGenerator(
         analysis["vars"] = self._load_yaml_mapping_dir(role_dir / "vars")
 
         # Analyze meta/main.yml for author information
-        meta_file = role_dir / "meta" / "main.yml"
-        if meta_file.exists():
+        meta_file = find_role_file(role_dir / "meta", "main")
+        if meta_file is not None:
             try:
                 with open(meta_file, "r", encoding="utf-8") as f:
                     content = f.read().strip()
                     if content:
-                        meta_data = yaml.safe_load(content)
+                        meta_data = load_role_yaml(content)
                         if isinstance(meta_data, dict):
                             authors = self._extract_authors_from_meta(meta_data)
                             analysis["authors"] = authors
@@ -767,6 +774,10 @@ class ArgumentSpecsGenerator(
         if not roles:
             raise CollectionNotFoundError(f"No roles found in {collection_path}/roles/")
 
+        self.processed_roles.clear()
+        self._role_specs.clear()
+        self.stats = dict.fromkeys(self.stats, 0)
+
         self.log_info(
             f"Found {len(roles)} roles in collection: {', '.join(roles)}", False
         )
@@ -778,6 +789,10 @@ class ArgumentSpecsGenerator(
 
             try:
                 self.process_single_role(str(role_path), role_name)
+                if not self.collection_mode:
+                    if not self.validate_specs():
+                        raise ValidationError(f"Validation failed for {role_name}")
+                    self._role_specs[role_name] = self.generate_yaml()
                 self.processed_roles.append(role_name)
                 self.stats["roles_processed"] += 1
             except Exception as e:
@@ -934,6 +949,11 @@ class ArgumentSpecsGenerator(
             short_description=short_description,
             description=description,
             author=author,
+            extra_fields={
+                key: value
+                for key, value in existing_specs.items()
+                if key not in ENTRY_FIELDS
+            },
         )
 
         # Preserve conditionals from existing specs
@@ -1043,6 +1063,24 @@ class ArgumentSpecsGenerator(
             )
             self.log_debug(f"Preserved existing option not rediscovered: {opt_name}")
 
+        for name, spec in entry_point.options.items():
+            if name in existing_options:
+                original = existing_options[name]
+                spec.required_explicit = "required" in original
+                spec.extra_fields = {
+                    key: value
+                    for key, value in original.items()
+                    if key not in OPTION_FIELDS and key != "_existing"
+                }
+
+        # Ansible eagerly resolves values of declared options during validation.
+        # An inferred option would require Vault access even when the role never
+        # consumes that variable. Keep explicitly curated options.
+        for values in (analysis["defaults"], analysis["vars"]):
+            for name, value in values.items():
+                if name not in existing_options and contains_vault(value):
+                    entry_point.options.pop(name, None)
+
         return entry_point
 
     def process_single_role(self, role_path: str, role_name: str = None):
@@ -1051,15 +1089,14 @@ class ArgumentSpecsGenerator(
         if role_name is None:
             role_name = role_dir.name
 
-        if not self.current_role:
-            self.current_role = role_name
+        self.current_role = role_name
 
         self.log_verbose("Analyzing role structure...")
         self.variable_context.clear()
 
         analysis = self.analyze_role_structure(role_path)
 
-        existing_specs = self.load_existing_specs(role_path)
+        existing_specs = self.load_existing_specs(role_path, strict=True)
         if existing_specs:
             self.log_verbose(
                 f"Loaded existing specs for entry points: {list(existing_specs.keys())}"
@@ -1069,7 +1106,8 @@ class ArgumentSpecsGenerator(
 
         self.entry_points.clear()
 
-        for entry_point_name in analysis["entry_points"]:
+        entry_names = dict.fromkeys((*analysis["entry_points"], *existing_specs))
+        for entry_point_name in entry_names:
             existing_entry_specs = existing_specs.get(entry_point_name, {})
             if existing_entry_specs:
                 existing_options_count = len(existing_entry_specs.get("options", {}))
@@ -1081,22 +1119,31 @@ class ArgumentSpecsGenerator(
                     f"Entry point '{entry_point_name}' has no existing specs"
                 )
 
-            entry_point = self._create_entry_point_spec(
-                entry_point_name, role_name, analysis, existing_entry_specs
-            )
+            if entry_point_name in analysis["entry_points"]:
+                entry_point = self._create_entry_point_spec(
+                    entry_point_name, role_name, analysis, existing_entry_specs
+                )
+            else:
+                entry_point = EntryPointSpec.from_existing_dict(
+                    entry_point_name, existing_entry_specs
+                )
             self.add_entry_point(entry_point)
-            self.stats["entry_points_created"] += 1
 
-        self.log_verbose(
-            f"Generated specs for {len(analysis['entry_points'])} entry point(s)"
-        )
+        if self.collection_mode:
+            if not self.validate_specs():
+                raise ValidationError(f"Validation failed for {role_name}")
+            self.save_role_specs(role_path, role_name)
+
+        self.stats["entry_points_created"] += len(entry_names)
+
+        self.log_verbose(f"Generated specs for {len(entry_names)} entry point(s)")
         self.log_verbose(f"Found {len(analysis['defaults'])} default variables")
 
         total_vars = 0
         new_vars = 0
         existing_vars = 0
 
-        for entry_point_name in analysis["entry_points"]:
+        for entry_point_name in entry_names:
             if entry_point_name in self.entry_points:
                 entry_point = self.entry_points[entry_point_name]
                 for var_name, arg_spec in entry_point.options.items():
@@ -1118,103 +1165,71 @@ class ArgumentSpecsGenerator(
                 f"Version tracking: {new_vars} new variables, {existing_vars} existing variables"
             )
 
-        if self.collection_mode:
-            self.save_role_specs(role_path, role_name)
+    def _read_role_specs(self, role_dir: Path):
+        """Read the argument specs Ansible will use, if the role defines any."""
+        dedicated = dedicated_specs_path(role_dir)
+        path = dedicated or find_role_file(role_dir / "meta", "main")
+        if path is None:
+            return None, None
+        with path.open(encoding="utf-8") as stream:
+            document = load_role_yaml(stream)
+        if not isinstance(document, dict) or "argument_specs" not in document:
+            if dedicated is not None:
+                raise ConfigError(f"Expected an argument_specs mapping in {path}")
+            return None, None
+        return path, document
 
-    def load_existing_specs(self, role_path: str) -> Dict[str, Dict[str, Any]]:
-        """Load existing argument specs to preserve manual descriptions"""
-        specs_file = Path(role_path) / "meta" / "argument_specs.yml"
-        existing_specs = {}
-
-        if not specs_file.exists():
-            return existing_specs
-
+    def load_existing_specs(
+        self, role_path: str, *, strict: bool = False
+    ) -> Dict[str, Dict[str, Any]]:
+        """Read curated entry points and options with their original metadata."""
         try:
-            with open(specs_file, "r", encoding="utf-8") as f:
-                content = f.read().strip()
-                if not content:
-                    return existing_specs
+            path, document = self._read_role_specs(Path(role_path))
+            if path is None:
+                return {}
+            self._parse_specs_document(document)
+        except (
+            OSError,
+            UnicodeError,
+            yaml.YAMLError,
+            ValueError,
+            ConfigError,
+        ) as error:
+            message = f"Could not load existing specs for {role_path}: {error}"
+            if strict:
+                raise ConfigError(message) from error
+            self.log_verbose(message)
+            return {}
 
-                specs_data = yaml.safe_load(content)
-                if (
-                    not isinstance(specs_data, dict)
-                    or "argument_specs" not in specs_data
-                ):
-                    return existing_specs
+        return {
+            name: {
+                **entry,
+                "options": {
+                    option: {**data, "_existing": True}
+                    for option, data in entry.get("options", {}).items()
+                },
+            }
+            for name, entry in document["argument_specs"].items()
+        }
 
-                for entry_name, entry_data in specs_data["argument_specs"].items():
-                    if not isinstance(entry_data, dict):
-                        continue
-
-                    entry_specs = {}
-
-                    if "description" in entry_data:
-                        entry_specs["description"] = entry_data["description"]
-                    if "short_description" in entry_data:
-                        entry_specs["short_description"] = entry_data[
-                            "short_description"
-                        ]
-                    if "author" in entry_data:
-                        entry_specs["author"] = entry_data["author"]
-
-                    for cond_key in (
-                        "required_if",
-                        "required_one_of",
-                        "mutually_exclusive",
-                        "required_together",
-                    ):
-                        if cond_key in entry_data:
-                            entry_specs[cond_key] = entry_data[cond_key]
-
-                    if "options" in entry_data and isinstance(
-                        entry_data["options"], dict
-                    ):
-                        entry_specs["options"] = {}
-                        for opt_name, opt_data in entry_data["options"].items():
-                            opt_spec = {"_existing": True}
-
-                            if isinstance(opt_data, dict):
-                                for field in (
-                                    "description",
-                                    "version_added",
-                                    "type",
-                                    "required",
-                                    "default",
-                                    "choices",
-                                    "elements",
-                                    "options",
-                                    "no_log",
-                                ):
-                                    if field in opt_data:
-                                        opt_spec[field] = opt_data[field]
-                            else:
-                                self.log_debug(
-                                    f"Warning: Variable '{opt_name}' in existing specs is not properly structured"
-                                )
-
-                            entry_specs["options"][opt_name] = opt_spec
-
-                    existing_specs[entry_name] = entry_specs
-
-                self.log_debug(
-                    f"Loaded existing specs with {len(existing_specs)} entry point(s)"
-                )
-                for ep_name, ep_data in existing_specs.items():
-                    options_count = len(ep_data.get("options", {}))
-                    self.log_trace(
-                        f"Entry point '{ep_name}': {options_count} existing options"
-                    )
-
-        except yaml.YAMLError as e:
-            self.log_verbose(
-                f"Warning: Could not parse existing specs file {specs_file}: {e}"
+    def load_role_specs_for_validation(self, role_path: str) -> Path | None:
+        """Load the same role metadata that generation reads."""
+        try:
+            path, document = self._read_role_specs(Path(role_path))
+            self.entry_points = (
+                self._parse_specs_document(document) if path is not None else {}
             )
-        except Exception as e:
-            self.log_verbose(
-                f"Warning: Could not load existing specs file {specs_file}: {e}"
-            )
-
-        return existing_specs
+        except (
+            OSError,
+            UnicodeError,
+            yaml.YAMLError,
+            ValueError,
+            ConfigError,
+        ) as error:
+            raise ConfigError(
+                f"Could not load specs for {role_path}: {error}"
+            ) from error
+        return path
 
     # ---------------------------------------------------------------- interactive mode
 
@@ -1390,7 +1405,7 @@ class ArgumentSpecsGenerator(
                 self.log_verbose(f"Warning: Defaults file is empty: {defaults_file}")
                 defaults = {}
             else:
-                defaults = yaml.safe_load(content)
+                defaults = load_role_yaml(content)
                 if not isinstance(defaults, dict):
                     self.log_verbose(
                         f"Warning: Defaults file does not contain a dictionary: {defaults_file}"
@@ -1403,6 +1418,8 @@ class ArgumentSpecsGenerator(
         )
 
         for var_name, var_value in defaults.items():
+            if contains_vault(var_value):
+                continue
             arg_spec = self._infer_argument_spec(
                 var_name, var_value, None, None, False, "1.0.0"
             )
@@ -1485,24 +1502,26 @@ class ArgumentSpecsGenerator(
 
     # --------------------------------------------------------------- validation
 
+    @staticmethod
+    def _parse_specs_document(data):
+        if not isinstance(data, dict) or not isinstance(
+            data.get("argument_specs"), dict
+        ):
+            raise ValueError("Expected an argument_specs mapping")
+        return {
+            name: EntryPointSpec.from_existing_dict(name, value)
+            for name, value in data["argument_specs"].items()
+        }
+
     def load_specs_for_validation(self, specs_file: str) -> None:
-        """Strictly load a specs document for both CLI validation modes."""
+        """Strictly load a spec document supplied by path."""
         try:
             with open(specs_file, "r", encoding="utf-8") as stream:
-                data = yaml.safe_load(stream)
-            if not isinstance(data, dict) or not isinstance(
-                data.get("argument_specs"), dict
-            ):
-                raise ValueError("Expected an argument_specs mapping")
-            entries = {
-                name: EntryPointSpec.from_existing_dict(name, value)
-                for name, value in data["argument_specs"].items()
-            }
+                self.entry_points = self._parse_specs_document(load_role_yaml(stream))
         except (OSError, UnicodeError, yaml.YAMLError, ValueError) as error:
             raise ConfigError(
                 f"Could not load specs from {specs_file}: {error}"
             ) from error
-        self.entry_points = entries
 
     def _validate_option(
         self, arg_name: str, arg_spec: ArgumentSpec, valid_types: set
@@ -1510,7 +1529,7 @@ class ArgumentSpecsGenerator(
         """Validate a single option; returns True when valid."""
         ok = True
 
-        if arg_spec.type not in valid_types:
+        if not isinstance(arg_spec.type, str) or arg_spec.type not in valid_types:
             self.log_error(f"Invalid type '{arg_spec.type}' for argument '{arg_name}'")
             ok = False
 
@@ -1528,13 +1547,20 @@ class ArgumentSpecsGenerator(
             self.log_error(f"Argument '{arg_name}' choices must be a list")
             ok = False
 
-        if arg_spec.elements is not None and arg_spec.elements not in valid_types:
-            self.log_error(
-                f"Invalid elements type '{arg_spec.elements}' for argument '{arg_name}'"
-            )
-            ok = False
+        if arg_spec.elements is not None:
+            if arg_spec.type != "list":
+                self.log_error(f"Argument '{arg_name}' elements require type list")
+                ok = False
+            if (
+                not isinstance(arg_spec.elements, str)
+                or arg_spec.elements not in valid_types
+            ):
+                self.log_error(
+                    f"Invalid elements type '{arg_spec.elements}' for argument '{arg_name}'"
+                )
+                ok = False
 
-        if arg_spec.type in ["list", "dict"] and not arg_spec.elements:
+        if arg_spec.type == "list" and not arg_spec.elements:
             self.log_verbose(
                 f"No elements type specified for {arg_spec.type} argument '{arg_name}'"
             )
@@ -1576,7 +1602,12 @@ class ArgumentSpecsGenerator(
     def validate_specs(self) -> bool:
         """Validate the generated argument specs"""
         valid = True
-        valid_types = {t.value for t in ArgumentType}
+        valid_types = {t.value for t in ArgumentType} | {
+            "bits",
+            "bytes",
+            "json",
+            "jsonarg",
+        }
 
         for entry_name, entry_point in self.entry_points.items():
             self.log_info(f"Validating entry point: {entry_name}")

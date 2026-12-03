@@ -3,7 +3,6 @@ Command-line interface for the argument spec generator.
 """
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
@@ -339,30 +338,39 @@ def _main_collection_mode(args, generator, quiet):
 
 def _validate_collection(args, generator, quiet):
     """Validate all existing specs in a collection."""
+    if not generator.is_collection_root(args.collection_path):
+        raise CollectionNotFoundError(
+            f"{args.collection_path} is not a collection root"
+        )
     roles = generator.find_roles(args.collection_path)
+    if args.role:
+        if args.role not in roles:
+            raise RoleNotFoundError(f"Role '{args.role}' not found in collection")
+        roles = [args.role]
+    validated = 0
     for role_name in roles:
         role_path = Path(args.collection_path) / "roles" / role_name
-        specs_file = role_path / "meta" / "argument_specs.yml"
-        if specs_file.exists():
-            _print_unless_quiet(f"Validating {role_name}...", quiet)
-            generator.load_specs_for_validation(str(specs_file))
-
-            if not generator.validate_specs():
-                raise ValidationError(f"Validation failed for {role_name}")
-            else:
-                _print_unless_quiet(f"✓ {role_name} specs are valid", quiet)
-
+        if generator.load_role_specs_for_validation(str(role_path)) is None:
+            continue
+        _print_unless_quiet(f"Validating {role_name}...", quiet)
+        if not generator.validate_specs():
+            raise ValidationError(f"Validation failed for {role_name}")
+        validated += 1
+        _print_unless_quiet(f"✓ {role_name} specs are valid", quiet)
+    if not validated:
+        raise ConfigError(f"No existing specs found in {args.collection_path}")
     _print_unless_quiet("✓ All collection specs are valid", quiet)
 
 
 def _main_single_role_mode(args, generator, quiet):
     """Handle single role mode logic."""
     if args.validate_only:
-        output_file = args.output or "meta/argument_specs.yml"
-        if not os.path.exists(output_file):
-            raise ConfigError(f"No existing specs found at {output_file}")
-
-        generator.load_specs_for_validation(output_file)
+        if args.output:
+            if not Path(args.output).is_file():
+                raise ConfigError(f"No existing specs found at {args.output}")
+            generator.load_specs_for_validation(args.output)
+        elif generator.load_role_specs_for_validation(".") is None:
+            raise ConfigError("No existing specs found at meta/argument_specs.yml")
     else:
         if args.from_defaults:
             generator.from_defaults_file(args.from_defaults, args.entry_point)
@@ -371,7 +379,7 @@ def _main_single_role_mode(args, generator, quiet):
         else:
             generator.interactive_mode()
 
-    if generator.entry_points:
+    if args.validate_only or generator.entry_points:
         if generator.validate_specs():
             _print_unless_quiet("✓ All specs are valid", quiet)
 

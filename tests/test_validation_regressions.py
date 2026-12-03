@@ -32,6 +32,7 @@ from generate_argument_specs import ArgumentSpecsGenerator, main
         {"required_together": [["app_name", "missing"]]},
         {"required_one_of": ""},
         {"options": {"app_name": {"type": "str", "required": "false"}}},
+        {"options": {"app_config": {"type": "dict", "elements": "str"}}},
     ],
 )
 def test_cli_rejects_invalid_nested_specs_and_constraints(
@@ -177,3 +178,80 @@ def test_cli_exclusions_are_repeatable_and_apply_to_new_and_existing_options(
     data = yaml.safe_load((role / "meta/argument_specs.yml").read_text())
     assert set(data["argument_specs"]["main"]["options"]) == {"app_name"}
     assert len(list((role / "meta").glob("argument_specs.yml.*.bak"))) == 1
+
+
+@pytest.mark.parametrize("extra_args", [[], ["--role", "example"], ["--quiet"]])
+def test_collection_cli_reports_failed_writes(
+    tmp_path, monkeypatch, capsys, extra_args
+):
+    role = tmp_path / "roles/example"
+    (role / "tasks").mkdir(parents=True)
+    (role / "tasks/main.yml").write_text("[]\n")
+    (role / "meta").write_text("Existing file that prevents creating a directory")
+    monkeypatch.setattr(
+        "sys.argv", ["prog", "--collection-path", str(tmp_path), *extra_args]
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    assert "Successfully processed" not in output
+    if "--quiet" not in extra_args:
+        assert "Could not save specs" in output
+
+
+@pytest.mark.parametrize("has_collection", [False, True])
+def test_collection_cli_validation_requires_a_spec(
+    tmp_path, monkeypatch, has_collection
+):
+    if has_collection:
+        (tmp_path / "roles/example/tasks").mkdir(parents=True)
+    monkeypatch.setattr(
+        "sys.argv", ["prog", "--collection-path", str(tmp_path), "--validate-only"]
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 1
+
+
+@pytest.mark.parametrize("filename", ["argument_specs.yaml", "main.yml"])
+def test_validate_only_checks_the_spec_source_used_by_ansible(
+    tmp_path, monkeypatch, filename
+):
+    meta = tmp_path / "roles/example/meta"
+    meta.mkdir(parents=True)
+    (meta / filename).write_text(
+        "argument_specs: {main: {options: {app_config: {type: dict, elements: str}}}}"
+    )
+    monkeypatch.setattr(
+        "sys.argv", ["prog", "--collection-path", str(tmp_path), "--validate-only"]
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 1
+
+
+def test_collection_cli_rejects_exclusion_that_breaks_a_constraint(
+    tmp_path, monkeypatch
+):
+    meta = tmp_path / "roles/example/meta"
+    meta.mkdir(parents=True)
+    specs = meta / "argument_specs.yml"
+    original = """argument_specs:
+  main:
+    options:
+      state: {type: str}
+      app_name: {type: str}
+    required_if:
+      - [state, present, [app_name]]
+"""
+    specs.write_text(original)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["prog", "--collection-path", str(tmp_path), "--exclude-variable", "app_name"],
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 1
+    assert specs.read_text() == original
+    assert not list(meta.glob("*.bak"))

@@ -81,6 +81,37 @@ def test_main_yml_takes_precedence_over_yaml_and_directory(tmp_path):
     assert gen.entry_points["main"].options["app_port"].default == 80
 
 
+@pytest.mark.parametrize("use_defaults_cli", [False, True])
+def test_vault_values_do_not_hide_other_defaults(tmp_path, use_defaults_cli):
+    write_files(
+        tmp_path,
+        {
+            "defaults/main.yml": """
+                api_token: !vault |
+                  $ANSIBLE_VAULT;1.1;AES256
+                  1234567890
+                app_config:
+                  value: !vault encrypted-placeholder
+                app_port: 8080
+            """,
+            "tasks/main.yml": '- debug:\n    msg: "{{ app_port }}"\n',
+        },
+    )
+    gen = ArgumentSpecsGenerator(collection_mode=False)
+    if use_defaults_cli:
+        gen.from_defaults_file(str(tmp_path / "defaults/main.yml"))
+    else:
+        gen.process_single_role(str(tmp_path))
+    options = gen.entry_points["main"].options
+    assert options["app_port"].default == 8080
+    assert options["app_port"].required is False
+    assert "api_token" not in options
+    assert "app_config" not in options
+    output = gen.generate_yaml()
+    assert "ANSIBLE_VAULT" not in output
+    assert "encrypted-placeholder" not in output
+
+
 def test_nested_includes_keep_paths_and_resolve_relative_to_parent(tmp_path):
     write_files(
         tmp_path,

@@ -104,7 +104,7 @@ class _UsageVisitor(NodeVisitor):
 
     def visit_Test(self, node, *args, **kwargs):
         protected = set()
-        if not self.require_defined and node.name.rsplit(".", 1)[-1] in {
+        if node.name.rsplit(".", 1)[-1] in {
             "defined",
             "undefined",
         }:
@@ -115,6 +115,14 @@ class _UsageVisitor(NodeVisitor):
             self._visit_scoped([node.node], optional=protected)
         for child in list(node.args) + list(node.kwargs):
             self.visit(child)
+
+    def visit_Output(self, node, *args, **kwargs):
+        self.generic_visit(node, *args, **kwargs)
+        if self.require_defined:
+            for expression in node.nodes:
+                self.usage.required.update(
+                    defined_guards(expression) - self.bound - self.optional
+                )
 
     def visit_And(self, node, *args, **kwargs):
         self.visit(node.left)
@@ -212,6 +220,7 @@ class _UsageVisitor(NodeVisitor):
                     template.value,
                     self.bound if with_context else _GLOBALS,
                     self.optional if with_context else set(),
+                    with_context,
                 )
                 if usage is not None:
                     self.usage.update(usage)

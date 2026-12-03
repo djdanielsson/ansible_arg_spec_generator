@@ -149,13 +149,14 @@ class TestGoldenRealisticRole:
 
         # Secret marking
         assert options["app_password"].no_log is True
+        assert options["app_password"].default is None
 
         # Path inference
         assert options["app_config_path"].type == "path"
 
         # Template-only var
         assert "app_listen_host" in options
-        assert options["app_listen_host"].required is True
+        assert options["app_listen_host"].required is False
 
         # Task var from vars/ (typed, but not exported as a vars-source option by default)
         assert "app_state" in options
@@ -183,6 +184,8 @@ class TestGoldenRealisticRole:
         assert opts["app_port"]["type"] == "int"
         assert opts["app_port"]["default"] == 8080
         assert opts["app_password"]["no_log"] is True
+        assert "default" not in opts["app_password"]
+        assert "changeme" not in specs_path.read_text(encoding="utf-8")
         assert opts["app_packages"]["type"] == "list"
         assert opts["app_packages"]["elements"] == "str"
         assert "app_listen_host" in opts
@@ -190,6 +193,18 @@ class TestGoldenRealisticRole:
 
         # Authors pulled from meta
         assert main["author"] == ["Test Author <test@example.com>"]
+
+    def test_nested_secret_values_are_not_copied_into_defaults(self, tmp_path):
+        (tmp_path / "defaults").mkdir()
+        (tmp_path / "defaults/main.yml").write_text(
+            "app_config: {api_token: dummy-review-token, timeout: 30}\n"
+        )
+        gen = ArgumentSpecsGenerator(collection_mode=False)
+        gen.process_single_role(str(tmp_path))
+        option = gen.entry_points["main"].options["app_config"].to_dict()
+        assert option["type"] == "dict"
+        assert "default" not in option
+        assert "dummy-review-token" not in gen.generate_yaml()
 
 
 class TestArgumentSpecsContract:

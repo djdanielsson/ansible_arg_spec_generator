@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Set
 import yaml
 
 from ._constants import _BUILTIN_EXACT, _BUILTIN_PREFIXES, _NON_VARIABLES
+from ._role_yaml import load_role_yaml
 from ._task_analysis import TaskAnalyzer, include_target, walk_tasks
 
 
@@ -22,7 +23,7 @@ class VariableExtractionMixin:
     def _analyze_variable_usage_context(self, content: str, task_file_path: Path):
         """Analyze how variables are used in task files to generate better descriptions"""
         try:
-            tasks = yaml.safe_load(content)
+            tasks = load_role_yaml(content)
             if not isinstance(tasks, list):
                 return
 
@@ -168,7 +169,6 @@ class VariableExtractionMixin:
             or "." in var_name
             or " " in var_name
             or var_name.isdigit()
-            or len(var_name) < 2
             or var_name.startswith("_")
         ):
             return False

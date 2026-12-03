@@ -81,7 +81,7 @@ class TestInferListElementType:
     """Test _infer_list_element_type method."""
 
     def test_empty_list(self, gen):
-        assert gen._infer_list_element_type([]) == "str"
+        assert gen._infer_list_element_type([]) is None
 
     def test_str_elements(self, gen):
         assert gen._infer_list_element_type(["a", "b", "c"]) == "str"
@@ -100,9 +100,11 @@ class TestInferListElementType:
         result = gen._infer_list_element_type([True, False])
         assert result in ("int", "bool")
 
-    def test_mixed_elements_most_common_wins(self, gen):
-        result = gen._infer_list_element_type(["a", "b", "c", 1])
-        assert result == "str"
+    @pytest.mark.parametrize("items", [["a", "b", "c", 1], [1, 2, "other"], [None]])
+    def test_elements_are_only_inferred_for_supported_homogeneous_lists(
+        self, gen, items
+    ):
+        assert gen._infer_list_element_type(items) is None
 
 
 class TestInferStringType:

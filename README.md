@@ -13,7 +13,7 @@ A Python tool that automatically generates `argument_specs.yml` files for Ansibl
 - **Single Role Mode**: Generate specs for individual roles with interactive or automated modes
 - **Intelligent Type Inference**: Detects types from default values (and path-like names/values)
 - **Variable Discovery**: Extracts variables from `defaults/main.yml` or `defaults/main/`, tasks, and templates (`vars/` via `--include-vars`)
-- **Secret Handling**: Sets `no_log: true` for password/token/secret-like names
+- **Secret Handling**: Marks secret-like options with `no_log: true` and omits their defaults from generated specs
 - **Smart Filtering**: Excludes registered variables, private (`_`-prefixed) variables, and Ansible built-ins
 - **Multiple Entry Points**: Supports roles with multiple task entry points
 - **Spec Preservation**: Keeps curated types, choices, conditionals, and `no_log` on regenerate
@@ -132,7 +132,7 @@ The tool analyzes your Ansible roles to automatically generate argument specific
 
 1. **Discovers Variables**: Extracts variables from `defaults/main.yml` or `defaults/main/`, task files, and templates (`vars/` only with `--include-vars`)
 2. **Infers Types**: Automatically detects variable types based on naming patterns and default values
-3. **Marks Secrets**: Sets `no_log: true` for password/token/secret-like variable names
+3. **Marks Secrets**: Sets `no_log: true` for password/token/secret-like names and leaves their values in the role's variable files
 4. **Detects Entry Points**: Identifies multiple task entry points (main.yml, install.yml, etc.)
 5. **Filters Variables**: Excludes registered variables, private variables, and Ansible built-ins
 6. **Preserves Curated Specs**: Keeps existing types, choices, conditionals, and `no_log` on regenerate
@@ -185,7 +185,6 @@ argument_specs:
       app_password:
         description: "Password for authentication"
         type: str
-        default: changeme
         no_log: true
 
       config_path:
@@ -213,8 +212,9 @@ Vars values may still be used for **type inference** when a variable appears in 
 Types come primarily from default values:
 - Python `bool` / `int` / `float` / `list` / `dict` → matching Ansible types
 - Path-like names (`*_path`, `*_dir`, …) with path-like values → `type: path`
-- List element types are inferred from list contents (`bool` checked before `int`)
-- Secret-like names (`password`, `token`, `secret`, …) → `no_log: true`
+- List element types are inferred only when all default items share a supported type
+- Secret-like names (`password`, `token`, `secret`, …) get `no_log: true`. Generated specs omit defaults for these options and for options marked `no_log`.
+- Variables with inline `!vault` values stay out of inferred options so validation does not decrypt them before the role uses them. Curated options are preserved without copying encrypted defaults.
 - Task/template inputs without a known value use `raw`, so lists and dictionaries are not incorrectly validated as strings; existing curated types take precedence
 
 ### Variable Filtering
@@ -227,21 +227,27 @@ Automatically excludes:
 
 ### Optional inputs and existing specs
 
-An input used only behind a `default`/`d` fallback or a defined-variable guard is
-optional. An unguarded reference elsewhere still makes it required, and an
-explicit `assert` that an input is defined is treated as a requirement. Existing
-curated `required` settings take precedence. Templates are analyzed with the
-scope of their rendering task; unreferenced templates contribute optional inputs.
+Inputs used only behind a `default`/`d` fallback or in a task body that can be
+skipped by `when` are optional. An unguarded use elsewhere can make an input
+required, including an assertion that requires it to be defined. Unused task
+variables contribute no inputs, and values from a statically resolved
+`include_vars` task are recognized by subsequent tasks. Existing curated
+`required` settings take precedence. Templates are analyzed with the scope of
+their rendering task. Unreferenced templates contribute optional inputs.
 
-Existing options are preserved during regeneration, including names that older
-versions mistakenly discovered. Remove known stale arguments explicitly:
+Regeneration preserves curated entry points, options, and metadata from
+the role's argument specs, including specs embedded in `meta/main.yml`.
+Remove known stale arguments explicitly:
 
 ```bash
 ansible-argument-spec-generator --role my_role \
   --exclude-variable package_entry --exclude-variable package_index
 ```
 
-Exclusions apply to both newly discovered and existing options. Use `--dry-run` to skip writes; normal writes retain the existing backup behavior.
+Exclusions apply to both newly discovered and existing options. If a constraint
+still references an excluded option, generation reports the error and keeps the
+existing file. Use `--dry-run` to skip writes. Normal writes retain the existing
+backup behavior.
 
 Analysis parses Jinja without executing lookups, custom filters, or tests. Static
 include paths are followed with their calling scope. File names computed at

@@ -164,7 +164,6 @@ class TestArgumentSpecsGeneratorValidation:
             "func()",  # Function calls
             "var[0]",  # Array access
             "123",  # Numeric values
-            "a",  # Too short
             " ",  # Spaces
         ]
 
@@ -181,9 +180,9 @@ class TestArgumentSpecsGeneratorValidation:
         assert not generator._is_valid_role_variable("")
         assert not generator._is_valid_role_variable(None)
 
-        # Very short variables (should be invalid - less than 2 chars)
-        assert not generator._is_valid_role_variable("a")
-        assert not generator._is_valid_role_variable("x")
+        # Ansible permits one-letter variable names.
+        assert generator._is_valid_role_variable("a")
+        assert generator._is_valid_role_variable("x")
 
         # Valid variables with numbers
         assert generator._is_valid_role_variable("var1")
