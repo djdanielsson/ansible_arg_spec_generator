@@ -86,9 +86,9 @@ class TestProcessSingleRole:
             "sample_role_config_path",
             "sample_role_packages",
             "sample_role_debug",
-            "sample_role_state",
         }
         assert expected.issubset(main_ep.options.keys())
+        assert "sample_role_state" not in main_ep.options
         assert main_ep.options["sample_role_port"].type == "int"
         assert main_ep.options["sample_role_enabled"].type == "bool"
         assert main_ep.options["sample_role_packages"].type == "list"

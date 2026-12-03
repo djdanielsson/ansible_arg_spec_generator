@@ -38,6 +38,15 @@ def contains_vault(value, seen=None):
     return any(contains_vault(child, seen) for child in children)
 
 
+def resolve_role_source(path: Path, root: Path) -> Path | None:
+    """Resolve a discovered path only if it stays under the selected root."""
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return resolved if resolved.is_relative_to(root) else None
+
+
 def find_role_file(directory: Path, name: str, extensions=(*_EXTENSIONS, "")):
     return next(
         (path for ext in extensions if (path := directory / f"{name}{ext}").is_file()),

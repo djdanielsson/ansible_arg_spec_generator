@@ -323,23 +323,58 @@ def test_jinja_optional_access_and_local_imports():
     assert usage.required == set()
 
 
-def test_unused_template_does_not_require_arguments(build_role):
+def test_unused_template_does_not_contribute_arguments(build_role):
     gen = build_role(
         {"tasks/main.yml": "[]", "templates/unused.j2": "{{ unused_value }}"}
     )
-    assert set(gen.entry_points["main"].options) == {"unused_value"}
-    assert not gen.entry_points["main"].options["unused_value"].required
+    assert not gen.entry_points["main"].options
 
 
-def test_role_vars_are_available_before_validation(build_role):
+def test_role_vars_do_not_become_public_when_read(build_role):
     gen = build_role(
         {
             "tasks/main.yml": '- debug:\n    msg: "{{ app_state }}"\n',
             "vars/main.yml": "app_state: present\n",
         }
     )
-    assert set(gen.entry_points["main"].options) == {"app_state"}
-    assert not gen.entry_points["main"].options["app_state"].required
+    assert not gen.entry_points["main"].options
+
+
+def test_only_reachable_task_inputs_contribute_to_the_spec(build_role):
+    gen = build_role({"tasks/main.yml": """
+                - name: "{{ display_only }}"
+                  debug:
+                    msg: "{{ dead_input }}"
+                  when: [false, "{{ skipped_condition }}"]
+                  register: skipped
+                - name: "{{ another_label }}"
+                  debug:
+                    msg: "{{ skipped }} {{ live_input }}"
+                - debug:
+                    msg: "{{ empty_loop_input }}"
+                  loop: []
+                - block:
+                    - debug:
+                        msg: hello
+                  rescue:
+                    - debug:
+                        msg: "{{ recovery_input }}"
+            """})
+    options = gen.entry_points["main"].options
+    assert set(options) == {"live_input", "recovery_input"}
+    assert options["live_input"].required
+    assert not options["recovery_input"].required
+
+
+def test_jinja_skips_constant_branches_and_binds_destructured_locals():
+    usage = analyze_jinja("""
+        {% if false %}{{ unused_branch }}{% elif true %}
+          {% with (left, right) = app_pair %}{{ left }} {{ right }}{% endwith %}
+        {% else %}{{ unused_fallback }}{% endif %}
+        {% block section %}{% set block_local = 'value' %}{{ block_local }}{% endblock %}
+        {{ block_local }}
+    """)
+    assert usage.names == {"app_pair", "block_local"}
 
 
 def test_valid_names_are_not_treated_as_literal_values(build_role):

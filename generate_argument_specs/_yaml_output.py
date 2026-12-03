@@ -93,9 +93,16 @@ class YamlOutputMixin:
     def role_specs_output_path(role_path: str) -> Path:
         role_dir = Path(role_path)
         existing = dedicated_specs_path(role_dir)
-        if existing is not None and existing.suffix != ".json":
-            return existing
-        return role_dir / "meta" / "argument_specs.yml"
+        output = (
+            existing
+            if existing is not None and existing.suffix != ".json"
+            else role_dir / "meta" / "argument_specs.yml"
+        )
+        if not output.resolve().is_relative_to(role_dir.resolve() / "meta"):
+            raise ConfigError(
+                f"Spec output is outside the role's meta directory: {output}"
+            )
+        return output
 
     def save_role_specs(self, role_path: str, role_name: str = None):
         """Save argument specs for a single role"""

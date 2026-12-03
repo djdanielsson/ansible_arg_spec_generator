@@ -202,10 +202,12 @@ The tool automatically extracts variables from multiple sources:
 - **Defaults**: Ansible's selected `defaults/main.yml`, `main.yaml`, `main.json`, or extensionless `main` file; a `defaults/main/` directory loads its supported files recursively
 - **Vars** (optional): the selected `vars/main` file or directory, using the same rules as defaults
 - **Task Files**: Jinja expressions, conditionals, loops, asserts, environment, tags, and static includes/imports (including nested paths and blocks)
-- **Templates**: Jinja2 variables under `templates/`
+- **Templates**: Jinja2 variables in templates referenced by role tasks, including static template includes
 - **Multiple Entry Points**: standalone task files not included by others (plus `main`)
 
-Vars values may still be used for **type inference** when a variable appears in tasks/templates, even if `--include-vars` is off. These variables remain optional because the role supplies them before validation. Unselected sibling files in `defaults/` and `vars/` are not merged automatically.
+Variables supplied only by `vars/` stay internal unless you use `--include-vars`
+or declare them in a curated spec. Unselected sibling files in `defaults/` and
+`vars/` are skipped.
 
 ### Smart Type Inference
 
@@ -229,11 +231,11 @@ Automatically excludes:
 
 Inputs used only behind a `default`/`d` fallback or in a task body that can be
 skipped by `when` are optional. An unguarded use elsewhere can make an input
-required, including an assertion that requires it to be defined. Unused task
-variables contribute no inputs, and values from a statically resolved
-`include_vars` task are recognized by subsequent tasks. Existing curated
-`required` settings take precedence. Templates are analyzed with the scope of
-their rendering task. Unreferenced templates contribute optional inputs.
+required, including an assertion that requires it to be defined. Rescue-only
+inputs stay optional. The generator skips unused task variables, display labels,
+and task bodies behind a literal false condition. Variables created by a
+statically resolved `include_vars` task are recognized by subsequent tasks.
+Existing curated `required` settings take precedence.
 
 Regeneration preserves curated entry points, options, and metadata from
 the role's argument specs, including specs embedded in `meta/main.yml`.
@@ -250,8 +252,10 @@ existing file. Use `--dry-run` to skip writes. Normal writes retain the existing
 backup behavior.
 
 Analysis parses Jinja without executing lookups, custom filters, or tests. Static
-include paths are followed with their calling scope. File names computed at
-runtime cannot be resolved statically; review those roles' generated options.
+task includes and templates are analyzed in their calling scope and within the
+role's `tasks/` and `templates/` directories. Files outside those directories are
+skipped, including symlinks pointing outside. Runtime-computed file names can
+leave inputs to be declared in a curated spec.
 
 ## Validation
 

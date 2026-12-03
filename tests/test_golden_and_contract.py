@@ -158,9 +158,8 @@ class TestGoldenRealisticRole:
         assert "app_listen_host" in options
         assert options["app_listen_host"].required is False
 
-        # Task var from vars/ (typed, but not exported as a vars-source option by default)
-        assert "app_state" in options
-        assert options["app_state"].type == "str"
+        # Role-internal vars stay private even when tasks read them.
+        assert "app_state" not in options
 
         # Private / registered must not appear
         assert "__app_internal" not in options

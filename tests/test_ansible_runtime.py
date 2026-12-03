@@ -89,6 +89,21 @@ CASES = {
         - ansible.builtin.assert:
             that: input_value is undefined or input_value == 'allowed'
     """},
+    "unreachable_inputs": {
+        "vars/main.yml": "internal_value: hello\n",
+        "templates/unused.j2": "{{ unused_value }}",
+        "tasks/main.yml": """
+            - ansible.builtin.debug:
+                msg: "{{ dead_input }}"
+              when: false
+            - block:
+                - ansible.builtin.debug:
+                    msg: "{{ internal_value }}"
+              rescue:
+                - ansible.builtin.debug:
+                    msg: "{{ recovery_input }}"
+        """,
+    },
     "unused_lazy_var": {"tasks/main.yml": """
         - ansible.builtin.debug:
             msg: hello
@@ -222,6 +237,8 @@ def test_generated_spec_preserves_working_role_execution(tmp_path, case):
         command, env=env, capture_output=True, text=True, timeout=45
     )
     assert generated.returncode == 0, generated.stdout + generated.stderr
+    if case == "unreachable_inputs":
+        assert set(gen.entry_points["main"].options) == {"recovery_input"}
     if case == "secret_default":
         failed = subprocess.run(
             [*command, "-e", "app_port=invalid"],

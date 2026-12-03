@@ -324,7 +324,7 @@ def _main_collection_mode(args, generator, quiet):
 
     if args.role:
         role_path = Path(args.collection_path) / "roles" / args.role
-        if not role_path.exists():
+        if args.role not in generator.find_roles(args.collection_path):
             raise RoleNotFoundError(f"Role '{args.role}' not found in collection")
         generator.process_single_role(str(role_path), args.role)
         generator.processed_roles.append(args.role)

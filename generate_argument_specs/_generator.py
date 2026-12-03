@@ -31,6 +31,7 @@ from ._role_yaml import (
     dedicated_specs_path,
     find_role_file,
     load_role_yaml,
+    resolve_role_source,
 )
 from ._task_analysis import TaskAnalyzer, include_target, task_file_key, walk_tasks
 from ._type_inference import TypeInferenceMixin
@@ -165,7 +166,8 @@ class ArgumentSpecsGenerator(
     def _load_yaml_mapping_dir(self, directory: Path) -> Dict[str, Any]:
         """Load Ansible's selected main file, or files beneath its main directory."""
         merged: Dict[str, Any] = {}
-        if not directory.is_dir():
+        root = directory.parent.resolve() / directory.name
+        if resolve_role_source(directory, root) is None or not directory.is_dir():
             return merged
         main = next(
             (
@@ -178,17 +180,22 @@ class ArgumentSpecsGenerator(
         if main is None:
             return merged
 
-        def mapping_files(path):
-            if path.is_file():
-                yield path
+        def mapping_files(path, ancestors=frozenset()):
+            source = resolve_role_source(path, root)
+            if source is None or source in ancestors:
                 return
-            for child in sorted(path.iterdir()):
+            if source.is_file():
+                yield source
+                return
+            if not source.is_dir():
+                return
+            for child in sorted(source.iterdir()):
                 if child.name.startswith(".") or child.name.endswith("~"):
                     continue
-                if child.is_dir():
-                    yield from mapping_files(child)
-                elif child.suffix in {".yml", ".yaml", ".json", ""}:
-                    yield child
+                if not child.suffix or (
+                    child.suffix in {".yml", ".yaml", ".json"} and child.is_file()
+                ):
+                    yield from mapping_files(child, ancestors | {source})
 
         for yaml_file in mapping_files(main):
             data = self._safe_load_yaml_file(yaml_file)
@@ -201,19 +208,8 @@ class ArgumentSpecsGenerator(
         return merged
 
     def _extract_template_variables(self, role_dir: Path) -> Set[str]:
-        """Find external Jinja names, respecting template-local declarations."""
-        analyzer = TaskAnalyzer(self, role_dir)
-        variables: Set[str] = set()
-        templates_dir = role_dir / "templates"
-        if templates_dir.is_dir():
-            for template_file in sorted(templates_dir.rglob("*")):
-                if template_file.is_file():
-                    variables.update(
-                        analyzer.analyze_template(template_file)
-                        .filtered(self._is_valid_role_variable)
-                        .names
-                    )
-        return variables
+        """Find external Jinja names in templates referenced by role tasks."""
+        return self.analyze_role_structure(str(role_dir))["template_vars"]
 
     def _lookup_known_value(self, var_name: str, analysis: Dict[str, Any]) -> Any:
         """Return a known value for typing from defaults or vars."""
@@ -319,23 +315,24 @@ class ArgumentSpecsGenerator(
 
     def is_collection_root(self, path: str = ".") -> bool:
         """Check if the current directory is a collection root"""
-        path_obj = Path(path)
-        has_roles = (path_obj / "roles").is_dir()
+        path_obj = Path(path).resolve()
+        roles = resolve_role_source(path_obj / "roles", path_obj)
+        has_roles = roles is not None and roles.is_dir()
         has_galaxy = (path_obj / "galaxy.yml").is_file()
 
-        return has_roles and (
-            has_galaxy or len(list((path_obj / "roles").iterdir())) > 0
-        )
+        return has_roles and (has_galaxy or any(roles.iterdir()))
 
     def find_roles(self, collection_path: str = ".") -> List[str]:
         """Find all roles in the collection"""
-        roles_dir = Path(collection_path) / "roles"
-        if not roles_dir.exists():
+        collection = Path(collection_path).resolve()
+        roles_dir = resolve_role_source(collection / "roles", collection)
+        if roles_dir is None or not roles_dir.is_dir():
             return []
 
         roles = []
         for item in roles_dir.iterdir():
-            if item.is_dir() and not item.name.startswith("."):
+            source = resolve_role_source(item, roles_dir)
+            if source is not None and source.is_dir() and not item.name.startswith("."):
                 role_indicators = [
                     "tasks/",
                     "defaults/",
@@ -405,6 +402,8 @@ class ArgumentSpecsGenerator(
         # Analyze meta/main.yml for author information
         meta_file = find_role_file(role_dir / "meta", "main")
         if meta_file is not None:
+            meta_file = resolve_role_source(meta_file, role_dir.resolve() / "meta")
+        if meta_file is not None:
             try:
                 with open(meta_file, "r", encoding="utf-8") as f:
                     content = f.read().strip()
@@ -468,6 +467,10 @@ class ArgumentSpecsGenerator(
 
         if analysis.get("defaults"):
             for var_name, default_value in analysis["defaults"].items():
+                if not self._is_valid_role_variable(var_name) or contains_vault(
+                    default_value
+                ):
+                    continue
                 all_variables[var_name] = {
                     "type": "str",
                     "default": default_value,
@@ -477,10 +480,14 @@ class ArgumentSpecsGenerator(
 
         if self.include_vars and analysis.get("vars"):
             for var_name, var_value in analysis["vars"].items():
-                if var_name not in all_variables:
+                if (
+                    var_name not in all_variables
+                    and self._is_valid_role_variable(var_name)
+                    and not contains_vault(var_value)
+                ):
                     all_variables[var_name] = {
                         "type": "str",
-                        "required": True,
+                        "required": False,
                         "description": f"Variable from vars: {var_name}",
                     }
 
@@ -519,8 +526,10 @@ class ArgumentSpecsGenerator(
 
         for _ in range(3):
             current_dir = current_dir.parent
-            galaxy_file = current_dir / "galaxy.yml"
-            if galaxy_file.exists():
+            galaxy_file = resolve_role_source(
+                current_dir / "galaxy.yml", current_dir.resolve()
+            )
+            if galaxy_file is not None and galaxy_file.is_file():
                 collection_root = current_dir
                 break
 
@@ -538,8 +547,10 @@ class ArgumentSpecsGenerator(
             except Exception as e:
                 self.log_verbose(f"Could not parse galaxy.yml: {e}")
 
-        meta_file = role_dir / "meta" / "main.yml"
-        if meta_file.exists():
+        meta_file = resolve_role_source(
+            role_dir / "meta" / "main.yml", role_dir.resolve() / "meta"
+        )
+        if meta_file is not None:
             try:
                 with open(meta_file, "r", encoding="utf-8") as f:
                     content = f.read().strip()
@@ -650,65 +661,71 @@ class ArgumentSpecsGenerator(
         role_dir = role_dir.resolve()
         tasks_dir = role_dir / "tasks"
         analyzer = TaskAnalyzer(self, role_dir)
-        task_files = []
-        if tasks_dir.is_dir():
-            task_files = sorted(
-                path
-                for path in tasks_dir.rglob("*")
-                if path.is_file()
-                and (path.suffix in {".yml", ".yaml"} or path.name == "main")
-            )
+        paths = {}
+        suffix_priority = {".yml": 0, ".yaml": 1, ".json": 2, "": 3}
+        if resolve_role_source(tasks_dir, tasks_dir) is not None and tasks_dir.is_dir():
+            for path in sorted(tasks_dir.rglob("*")):
+                if any(
+                    part.startswith(".") or part.endswith("~")
+                    for part in path.relative_to(tasks_dir).parts
+                ):
+                    continue
+                if (
+                    path.suffix not in {".yml", ".yaml", ".json"}
+                    and path.name != "main"
+                ):
+                    continue
+                if not path.is_file():
+                    continue
+                key = task_file_key(path, tasks_dir)
+                if (
+                    key not in paths
+                    or suffix_priority[path.suffix] < suffix_priority[paths[key].suffix]
+                ):
+                    paths[key] = path
         analysis["tasks_dir"] = tasks_dir
         analysis["file_includes_map"] = {}
         all_included = set()
-        paths = {}
-        for path in task_files:
-            key = task_file_key(path, tasks_dir)
-            # Ansible prefers .yml to .yaml when both spellings exist.
-            if key not in paths or path.suffix == ".yml":
-                paths[key] = path
+        sources = {}
         for key, path in paths.items():
+            source = resolve_role_source(path, tasks_dir)
+            if source is not None and isinstance(analyzer.load(source)[1], list):
+                sources[key] = source
+        role_vars = (
+            set()
+            if self.include_vars
+            else analysis.get("vars", {}).keys() - analysis.get("defaults", {}).keys()
+        )
+        keys_by_source = {}
+        for key, source in sources.items():
+            keys_by_source.setdefault(source, set()).add(key)
+        for key, source in sources.items():
             analysis["all_task_files"].add(key)
-            _, tasks = analyzer.load(path)
+            _, tasks = analyzer.load(source)
             includes = set()
             for task in walk_tasks(tasks):
                 target = include_target(task)
-                resolved = analyzer.resolve_include(target, path.parent)
+                resolved = analyzer.resolve_include(target, source.parent)
                 if resolved is not None:
-                    try:
-                        includes.add(task_file_key(resolved, tasks_dir))
-                    except ValueError:
-                        self.log_verbose(
-                            f"Include outside the role task directory: {resolved}"
-                        )
+                    includes.update(keys_by_source.get(resolved, ()))
             all_included.update(includes)
             analysis["file_includes_map"][key] = includes
             analysis["file_variables"][key] = analyzer.analyze_file(
-                path, follow_includes=False
+                source, bound=role_vars, follow_includes=False
             ).names
         analysis["included_files"] = all_included
-        self._determine_entry_points(list(paths.values()), all_included, analysis)
+        self._determine_entry_points(
+            [paths[key] for key in sources], all_included, analysis
+        )
 
-        analyzer.referenced_templates.clear()
         analyzer.template_usage = VariableUsage()
         entry_usage = {}
         for name in analysis["entry_points"]:
             entry_usage[name] = (
-                analyzer.analyze_file(paths[name]) if name in paths else VariableUsage()
+                analyzer.analyze_file(sources[name], bound=role_vars)
+                if name in sources
+                else VariableUsage()
             )
-        # Unreferenced templates remain discoverable, but cannot impose required
-        # arguments on a role that never renders them.
-        templates_dir = role_dir / "templates"
-        if templates_dir.is_dir():
-            for template in sorted(templates_dir.rglob("*")):
-                if (
-                    template.is_file()
-                    and template.resolve() not in analyzer.referenced_templates
-                ):
-                    orphan_usage = analyzer.analyze_template(template).filtered(
-                        self._is_valid_role_variable
-                    )
-                    entry_usage["main"].names.update(orphan_usage.names)
         analysis["entry_point_usage"] = entry_usage
         analysis["task_vars"] = set().union(
             *(usage.names for usage in entry_usage.values())
@@ -1171,7 +1188,12 @@ class ArgumentSpecsGenerator(
         path = dedicated or find_role_file(role_dir / "meta", "main")
         if path is None:
             return None, None
-        with path.open(encoding="utf-8") as stream:
+        source = resolve_role_source(path, role_dir.resolve() / "meta")
+        if source is None:
+            raise ConfigError(
+                f"Spec source is outside the role's meta directory: {path}"
+            )
+        with source.open(encoding="utf-8") as stream:
             document = load_role_yaml(stream)
         if not isinstance(document, dict) or "argument_specs" not in document:
             if dedicated is not None:
@@ -1418,7 +1440,7 @@ class ArgumentSpecsGenerator(
         )
 
         for var_name, var_value in defaults.items():
-            if contains_vault(var_value):
+            if not self._is_valid_role_variable(var_name) or contains_vault(var_value):
                 continue
             arg_spec = self._infer_argument_spec(
                 var_name, var_value, None, None, False, "1.0.0"

@@ -8,7 +8,7 @@ import yaml
 from jinja2 import TemplateSyntaxError
 
 from ._jinja_analysis import VariableUsage, analyze_jinja, expression_guards
-from ._role_yaml import load_role_yaml
+from ._role_yaml import load_role_yaml, resolve_role_source
 
 _INCLUDE_MODULES = {"include_tasks", "import_tasks", "include", "import_playbook"}
 _ROLE_INCLUDE_MODULES = {"include_role", "import_role"}
@@ -32,33 +32,57 @@ def walk_tasks(tasks):
             yield from walk_tasks(task.get(section))
 
 
+def _module_options(value, args, free_form=None):
+    options = dict(args) if isinstance(args, dict) else {}
+    if isinstance(value, dict):
+        options.update(value)
+    elif isinstance(value, str):
+        value = value.strip()
+        if re.match(r"^[a-zA-Z_][a-zA-Z_0-9]*=", value):
+            try:
+                options.update(dict(word.split("=", 1) for word in shlex.split(value)))
+            except ValueError:
+                pass
+        elif value and free_form is not None:
+            options.setdefault(free_form, value)
+    return options
+
+
+def _literal_path(value):
+    return (
+        isinstance(value, str)
+        and value
+        and not any(marker in value for marker in ("{{", "{%", "{#"))
+    )
+
+
 def include_target(task):
     for key, value in task.items():
         if module_name(key) in _INCLUDE_MODULES:
-            if isinstance(value, dict):
-                value = value.get("file")
-            if isinstance(value, str) and not any(
-                marker in value for marker in ("{{", "{%", "{#")
-            ):
-                return value.strip()
+            target = _module_options(value, task.get("args"), "file").get("file")
+            if _literal_path(target):
+                return target.strip()
     return None
 
 
 def task_file_key(path, tasks_dir):
     relative = path.relative_to(tasks_dir)
-    if relative.suffix in {".yml", ".yaml"}:
+    if relative.suffix in {".yml", ".yaml", ".json"}:
         relative = relative.with_suffix("")
     return relative.as_posix()
 
 
 class TaskAnalyzer:
-    def __init__(self, generator, role_dir=None):
+    def __init__(self, generator, role_dir=None, *, task_root=None):
         self.generator = generator
-        self.role_dir = role_dir
-        self.tasks_dir = role_dir / "tasks" if role_dir is not None else None
-        self.templates_dir = role_dir / "templates" if role_dir is not None else None
+        self.role_dir = role_dir.resolve() if role_dir is not None else None
+        self.tasks_dir = (
+            self.role_dir / "tasks" if self.role_dir is not None else task_root
+        )
+        self.templates_dir = (
+            self.role_dir / "templates" if self.role_dir is not None else None
+        )
         self.cache = {}
-        self.referenced_templates = set()
         self.template_usage = VariableUsage()
 
     def load(self, path):
@@ -66,11 +90,16 @@ class TaskAnalyzer:
             try:
                 with open(path, "r", encoding="utf-8") as stream:
                     content = stream.read()
-                self.generator._analyze_variable_usage_context(content, path)
                 try:
                     tasks = load_role_yaml(content)
                 except yaml.YAMLError:
                     tasks = None
+                if isinstance(tasks, list) and not all(
+                    isinstance(task, dict) for task in tasks
+                ):
+                    tasks = None
+                if self.role_dir is None or isinstance(tasks, list):
+                    self.generator._analyze_variable_usage_context(content, path)
                 self.cache[path] = (content, tasks)
             except (OSError, UnicodeError) as error:
                 self.generator.log_verbose(f"Could not read task file {path}: {error}")
@@ -95,11 +124,13 @@ class TaskAnalyzer:
                 paths = [
                     candidate.with_suffix(".yml"),
                     candidate.with_suffix(".yaml"),
+                    candidate.with_suffix(".json"),
                     candidate,
                 ]
             for path in paths:
-                if path.is_file():
-                    return path.resolve()
+                resolved = resolve_role_source(path, self.tasks_dir or parent)
+                if resolved is not None and resolved.is_file():
+                    return resolved
         return None
 
     def value_usage(
@@ -198,16 +229,25 @@ class TaskAnalyzer:
         stack=(),
         local_vars=None,
     ):
-        try:
-            path = path.resolve()
-        except OSError as error:
-            self.generator.log_verbose(f"Could not resolve task file {path}: {error}")
+        if self.tasks_dir is not None:
+            path = resolve_role_source(path, self.tasks_dir)
+        else:
+            try:
+                path = path.resolve()
+            except (OSError, RuntimeError) as error:
+                self.generator.log_verbose(
+                    f"Could not resolve task file {path}: {error}"
+                )
+                return VariableUsage()
+        if path is None:
             return VariableUsage()
         if path in stack:
             return VariableUsage()
         known = set() if known is None else known
         content, tasks = self.load(path)
         if not isinstance(tasks, list):
+            if self.role_dir is not None:
+                return VariableUsage()
             # Recover complete Jinja expressions from malformed YAML, without
             # interpreting comments and literal words as task declarations.
             usage = VariableUsage()
@@ -231,10 +271,10 @@ class TaskAnalyzer:
         return usage.filtered(self.generator._is_valid_role_variable)
 
     def analyze_template(self, path, bound=(), optional=(), stack=(), local_vars=None):
-        path = path.resolve()
-        if path in stack:
+        root = self.templates_dir or path.parent.resolve()
+        path = resolve_role_source(path, root)
+        if path is None or not path.is_file() or path in stack:
             return VariableUsage()
-        self.referenced_templates.add(path)
         included_usage = VariableUsage()
 
         def load_template(name, child_bound, child_optional, with_context):
@@ -244,8 +284,8 @@ class TaskAnalyzer:
                 else [path.parent]
             )
             for directory in roots:
-                child = directory / name
-                if child.is_file():
+                child = resolve_role_source(directory / name, root)
+                if child is not None and child.is_file():
                     included_usage.update(
                         self.analyze_template(
                             child,
@@ -279,18 +319,7 @@ class TaskAnalyzer:
 
     def _included_var_names(self, value, task, task_path):
         """Find bindings created by a statically located include_vars task."""
-        options = dict(task["args"]) if isinstance(task.get("args"), dict) else {}
-        if isinstance(value, dict):
-            options.update(value)
-        elif isinstance(value, str) and value.strip():
-            value = value.strip()
-            if value.startswith(("file=", "dir=", "name=")):
-                try:
-                    options.update(word.split("=", 1) for word in shlex.split(value))
-                except ValueError:
-                    return set()
-            else:
-                options.setdefault("file", value)
+        options = _module_options(value, task.get("args"), "file")
         name = options.get("name")
         if name:
             return {name} if isinstance(name, str) and name.isidentifier() else set()
@@ -303,9 +332,7 @@ class TaskAnalyzer:
             return set()
         directory = "dir" in options
         source = options.get("dir") if directory else options.get("file")
-        if not isinstance(source, str) or any(
-            marker in source for marker in ("{{", "{%", "{#")
-        ):
+        if not _literal_path(source):
             return set()
         parent = task_path.parent
         role_root = self.role_dir or parent
@@ -313,8 +340,8 @@ class TaskAnalyzer:
         if self.role_dir is not None:
             roots = [self.role_dir / "vars", self.role_dir, *roots]
         for root in roots:
-            candidate = (root / source).resolve()
-            if not candidate.is_relative_to(role_root):
+            candidate = resolve_role_source(root / source, role_root)
+            if candidate is None:
                 continue
             if directory and candidate.is_dir():
                 files = (
@@ -336,10 +363,11 @@ class TaskAnalyzer:
 
         names = set()
         for path in files:
-            if not path.resolve().is_relative_to(role_root):
+            resolved = resolve_role_source(path, role_root)
+            if resolved is None or not resolved.is_file():
                 continue
             try:
-                with path.open(encoding="utf-8") as stream:
+                with resolved.open(encoding="utf-8") as stream:
                     variables = load_role_yaml(stream)
             except (OSError, UnicodeError, yaml.YAMLError):
                 continue
@@ -381,6 +409,11 @@ class TaskAnalyzer:
             for key, value in task.items():
                 if key == "loop" or (isinstance(key, str) and key.startswith("with_")):
                     usage.update(read(value, scope, optional))
+            registered = task.get("register")
+            if task.get("loop") == [] or task.get("with_items") == []:
+                if isinstance(registered, str):
+                    known.add(registered)
+                continue
             control = task.get("loop_control", {})
             control = control if isinstance(control, dict) else {}
             if loop:
@@ -394,15 +427,22 @@ class TaskAnalyzer:
             conditions = task.get("when", [])
             conditions = conditions if isinstance(conditions, list) else [conditions]
             conditional_execution = False
+            skip_body = False
             for condition in conditions:
+                if condition is False:
+                    skip_body = True
+                    break
                 condition_usage = read(condition, scope, guarded, expression=True)
                 if conditional_execution:
                     condition_usage.required.clear()
                 usage.update(condition_usage)
                 guarded.update(expression_guards(condition))
                 conditional_execution |= condition is not True
+            if skip_body:
+                if isinstance(registered, str):
+                    known.add(registered)
+                continue
             body = VariableUsage()
-            registered = task.get("register")
             assigned_names = set()
             for key, value in task.items():
                 if module_name(key) == "set_fact" and isinstance(value, dict):
@@ -424,6 +464,7 @@ class TaskAnalyzer:
 
             for key, value in task.items():
                 if key in _BLOCKS | _CONDITIONS | {
+                    "name",
                     "vars",
                     "loop",
                     "loop_control",
@@ -451,23 +492,17 @@ class TaskAnalyzer:
                         )
                 else:
                     body.update(read(value, scope, guarded))
-                if (
-                    short_name == "template"
-                    and isinstance(value, dict)
-                    and self.templates_dir is not None
-                ):
-                    source = value.get("src")
-                    if isinstance(source, str) and not any(
-                        marker in source for marker in ("{{", "{%", "{#")
-                    ):
-                        template = (self.templates_dir / source).resolve()
-                        if template.is_file():
-                            self.referenced_templates.add(template)
-                            body.update(
-                                self.analyze_template(
-                                    template, scope, guarded, local_vars=local_vars
-                                )
+                if short_name == "template" and self.templates_dir is not None:
+                    source = _module_options(value, task.get("args")).get("src")
+                    if _literal_path(source):
+                        body.update(
+                            self.analyze_template(
+                                self.templates_dir / source,
+                                scope,
+                                guarded,
+                                local_vars=local_vars,
                             )
+                        )
 
             # Included tasks see loop/task-local variables and previously created
             # host variables. Host variables assigned by the include persist.
@@ -517,18 +552,18 @@ class TaskAnalyzer:
                 )
                 if isinstance(task.get("rescue"), list):
                     rescue_known = known.copy()
-                    body.update(
-                        self.analyze_tasks(
-                            task["rescue"],
-                            path,
-                            scope,
-                            rescue_known,
-                            guarded,
-                            follow_includes,
-                            stack,
-                            local_vars,
-                        )
+                    rescue_usage = self.analyze_tasks(
+                        task["rescue"],
+                        path,
+                        scope,
+                        rescue_known,
+                        guarded,
+                        follow_includes,
+                        stack,
+                        local_vars,
                     )
+                    rescue_usage.required.clear()
+                    body.update(rescue_usage)
                     block_known.intersection_update(rescue_known)
                 body.update(
                     self.analyze_tasks(

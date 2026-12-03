@@ -18,7 +18,12 @@ class VariableExtractionMixin:
 
     def extract_variables_from_task_file(self, task_file_path: Path) -> Set[str]:
         """Extract external names, respecting task-local and loop bindings."""
-        return TaskAnalyzer(self).analyze_file(Path(task_file_path)).names
+        try:
+            path = Path(task_file_path).resolve()
+        except (OSError, RuntimeError) as error:
+            self.log_verbose(f"Could not resolve task file {task_file_path}: {error}")
+            return set()
+        return TaskAnalyzer(self, task_root=path.parent).analyze_file(path).names
 
     def _analyze_variable_usage_context(self, content: str, task_file_path: Path):
         """Analyze how variables are used in task files to generate better descriptions"""
@@ -186,7 +191,7 @@ class VariableExtractionMixin:
             target = include_target(task)
             if target:
                 path = Path(target)
-                if path.suffix in {".yml", ".yaml"}:
+                if path.suffix in {".yml", ".yaml", ".json"}:
                     path = path.with_suffix("")
                 includes.add(path.as_posix())
         return includes
