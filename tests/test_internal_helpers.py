@@ -327,6 +327,7 @@ class TestSaveAllRoleSpecs:
         gen = ArgumentSpecsGenerator(collection_mode=True, verbosity=0)
         gen.process_collection(str(sample_collection_structure))
 
+        original = {}
         for role in gen.processed_roles:
             specs = (
                 sample_collection_structure
@@ -335,7 +336,8 @@ class TestSaveAllRoleSpecs:
                 / "meta"
                 / "argument_specs.yml"
             )
-            specs.unlink(missing_ok=True)
+            original[role] = specs.read_text()
+            specs.unlink()
 
         gen.save_all_role_specs(str(sample_collection_structure))
 
@@ -347,7 +349,26 @@ class TestSaveAllRoleSpecs:
                 / "meta"
                 / "argument_specs.yml"
             )
-            assert specs.exists()
+            assert specs.read_text() == original[role]
+
+    def test_save_all_after_analysis_only(self, sample_collection_structure):
+        gen = ArgumentSpecsGenerator(collection_mode=False, verbosity=0)
+        gen.process_collection(str(sample_collection_structure))
+
+        files = {
+            role: sample_collection_structure
+            / "roles"
+            / role
+            / "meta/argument_specs.yml"
+            for role in gen.processed_roles
+        }
+        assert not any(path.exists() for path in files.values())
+        gen.save_all_role_specs(str(sample_collection_structure))
+        for role, path in files.items():
+            options = yaml.safe_load(path.read_text())["argument_specs"]["main"][
+                "options"
+            ]
+            assert f"{role}_port" in options
 
 
 class TestAnalyzeRoleStructureErrors:

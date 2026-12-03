@@ -4,8 +4,13 @@ Mixin class for type inference and smart description generation.
 
 from typing import Any
 
-from ._constants import _SECRET_NAME_MARKERS
-from ._models import ArgumentSpec
+from ._models import (
+    ArgumentSpec,
+    contains_secret_fields,
+    is_secret_name,
+    redact_default_description,
+)
+from ._role_yaml import VAULT_VALUE, contains_vault
 
 
 class TypeInferenceMixin:
@@ -13,8 +18,7 @@ class TypeInferenceMixin:
 
     def _should_no_log(self, name: str) -> bool:
         """Return True when a variable name suggests a secret value."""
-        name_lower = (name or "").lower()
-        return any(marker in name_lower for marker in _SECRET_NAME_MARKERS)
+        return is_secret_name(name)
 
     def _infer_argument_spec(
         self,
@@ -28,10 +32,16 @@ class TypeInferenceMixin:
     ) -> ArgumentSpec:
         """Infer argument specification from a default value, preserving existing fields."""
         existing_opt = existing_opt or {}
+        no_log = existing_opt.get("no_log")
+        secret = self._should_no_log(name) or no_log is True
+        if no_log is None and secret:
+            no_log = True
         elements = None
         choices = None
 
-        if isinstance(value, bool):
+        if value is VAULT_VALUE:
+            arg_type = "raw"
+        elif isinstance(value, bool):
             arg_type = "bool"
         elif isinstance(value, int):
             arg_type = "int"
@@ -50,6 +60,8 @@ class TypeInferenceMixin:
         # Prefer curated fields from an existing argument_specs.yml
         if existing_opt.get("type"):
             arg_type = existing_opt["type"]
+            if arg_type != "list":
+                elements = None
         if "elements" in existing_opt and existing_opt["elements"] is not None:
             elements = existing_opt["elements"]
         if "choices" in existing_opt and existing_opt["choices"] is not None:
@@ -62,7 +74,13 @@ class TypeInferenceMixin:
             description = existing_opt["description"]
             self.log_trace(f"Using existing description for {name}")
         else:
-            description = self._generate_smart_description(name, value, arg_type)
+            description = self._generate_smart_description(
+                name, None if secret or contains_vault(value) else value, arg_type
+            )
+        if secret:
+            description = redact_default_description(
+                description, existing_opt.get("default", value)
+            )
 
         version_added = None
         if existing_version_added:
@@ -86,19 +104,20 @@ class TypeInferenceMixin:
             required = False
 
         default = value if value is not None else existing_opt.get("default")
-        if "default" in existing_opt and existing_opt.get("_prefer_existing_default"):
-            default = existing_opt["default"]
-
-        no_log = existing_opt.get("no_log")
-        if no_log is None:
-            no_log = True if self._should_no_log(name) else None
-
+        if required or existing_opt.get("_prefer_existing_default"):
+            default = existing_opt.get("default")
         options = existing_opt.get("options")
+        if (
+            secret
+            or contains_vault(default)
+            or contains_secret_fields(default, options)
+        ):
+            default = None
 
         return ArgumentSpec(
             name=name,
             type=arg_type,
-            required=bool(required),
+            required=required,
             default=default,
             description=description,
             elements=elements,
@@ -108,28 +127,19 @@ class TypeInferenceMixin:
             options=options,
         )
 
-    def _infer_list_element_type(self, value: list) -> str:
-        """Infer the element type for a list"""
-        if not value:
-            return "str"
-
-        type_counts = {}
-        for elem in value:
-            # bool must be checked before int (bool is a subclass of int)
-            if isinstance(elem, bool):
-                elem_type = "bool"
-            elif isinstance(elem, dict):
-                elem_type = "dict"
-            elif isinstance(elem, int):
-                elem_type = "int"
-            elif isinstance(elem, float):
-                elem_type = "float"
-            else:
-                elem_type = "str"
-
-            type_counts[elem_type] = type_counts.get(elem_type, 0) + 1
-
-        return max(type_counts.items(), key=lambda x: x[1])[0]
+    def _infer_list_element_type(self, value: list) -> str | None:
+        """Constrain elements only when all defaults share a supported type."""
+        element_types = {type(element) for element in value}
+        if len(element_types) == 1:
+            return {
+                bool: "bool",
+                dict: "dict",
+                float: "float",
+                int: "int",
+                list: "list",
+                str: "str",
+            }.get(element_types.pop())
+        return None
 
     def _infer_string_type(self, name: str, value: str) -> str:
         """Infer more specific types for string values based on name and content"""

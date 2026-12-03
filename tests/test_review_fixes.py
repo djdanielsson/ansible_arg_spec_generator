@@ -61,7 +61,7 @@ class TestIncludeVarsOption:
         (role / "defaults" / "main.yml").write_text("role_port: 80\n")
         (role / "vars" / "main.yml").write_text("role_internal_only: true\n")
         (role / "tasks" / "main.yml").write_text(
-            '---\n- debug:\n    msg: "{{ role_port }}"\n'
+            '---\n- debug:\n    msg: "{{ role_port }} {{ role_internal_only }}"\n'
         )
 
         gen = ArgumentSpecsGenerator(collection_mode=False, include_vars=False)
@@ -131,7 +131,9 @@ class TestMultiFileAndTemplates:
         (role / "templates").mkdir()
         (role / "meta").mkdir()
         (role / "defaults" / "main.yml").write_text("{}\n")
-        (role / "tasks" / "main.yml").write_text("---\n[]\n")
+        (role / "tasks" / "main.yml").write_text(
+            "- template:\n    src: app.conf.j2\n    dest: /tmp/app.conf\n"
+        )
         (role / "templates" / "app.conf.j2").write_text(
             "listen {{ app_listen_port }}\nuser {{ app_user }}\n"
         )

@@ -3,10 +3,15 @@ Mixin class for YAML generation and file output.
 """
 
 import shutil
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import yaml
+
+from ._exceptions import ConfigError
+from ._role_yaml import dedicated_specs_path
 
 
 class YamlOutputMixin:
@@ -55,7 +60,7 @@ class YamlOutputMixin:
         if not output_file.exists():
             return
 
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
         backup_path = output_file.with_name(f"{output_file.name}.{stamp}.bak")
         shutil.copy2(output_file, backup_path)
         self.log_verbose(f"Backed up existing file to: {backup_path}")
@@ -68,16 +73,36 @@ class YamlOutputMixin:
             self.log_info(f"Dry run: would write to {output_file}", role_prefix=False)
             return
 
-        path = Path(output_file)
-        if path.parent and str(path.parent) not in ("", "."):
-            path.parent.mkdir(parents=True, exist_ok=True)
-
-        self._backup_file_if_needed(path)
-
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(yaml_content)
-
+        self._write_specs(Path(output_file), yaml_content)
         self.log_info(f"Argument specs saved to: {output_file}", role_prefix=False)
+
+    def _write_specs(self, path: Path, yaml_content: str):
+        # Follow an existing symlink as the previous writer did.
+        destination = path.resolve()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=destination.parent) as staging:
+            temporary = Path(staging) / destination.name
+            with open(temporary, "w", encoding="utf-8") as stream:
+                stream.write(yaml_content)
+            if destination.exists():
+                temporary.chmod(stat.S_IMODE(destination.stat().st_mode))
+            self._backup_file_if_needed(path)
+            temporary.replace(destination)
+
+    @staticmethod
+    def role_specs_output_path(role_path: str) -> Path:
+        role_dir = Path(role_path)
+        existing = dedicated_specs_path(role_dir)
+        output = (
+            existing
+            if existing is not None and existing.suffix != ".json"
+            else role_dir / "meta" / "argument_specs.yml"
+        )
+        if not output.resolve().is_relative_to(role_dir.resolve() / "meta"):
+            raise ConfigError(
+                f"Spec output is outside the role's meta directory: {output}"
+            )
+        return output
 
     def save_role_specs(self, role_path: str, role_name: str = None):
         """Save argument specs for a single role"""
@@ -88,27 +113,27 @@ class YamlOutputMixin:
             self.log_verbose(f"No entry points found for role {role_name}")
             return
 
-        output_file = Path(role_path) / "meta" / "argument_specs.yml"
-        yaml_content = self.generate_yaml()
-
+        output_file = self.role_specs_output_path(role_path)
         if self.dry_run:
             self.log_verbose(f"Dry run: would write to {output_file}")
             return
 
+        yaml_content = self.generate_yaml()
         try:
-            output_file.parent.mkdir(parents=True, exist_ok=True)
-            self._backup_file_if_needed(output_file)
-
-            with open(output_file, "w", encoding="utf-8") as f:
-                f.write(yaml_content)
-
-            self.log_verbose(f"Saved argument specs to: {output_file}")
-
-        except Exception as e:
-            self.log_error(f"Error saving specs for role {role_name}: {e}")
+            self._write_specs(output_file, yaml_content)
+        except (OSError, UnicodeError) as error:
+            raise ConfigError(
+                f"Could not save specs to {output_file}: {error}"
+            ) from error
+        self._role_specs[role_name] = yaml_content
+        self.log_verbose(f"Saved argument specs to: {output_file}")
 
     def save_all_role_specs(self, collection_path: str = "."):
         """Save argument specs for all processed roles"""
+        if self.dry_run:
+            return
         for role_name in self.processed_roles:
             role_path = Path(collection_path) / "roles" / role_name
-            self.save_role_specs(str(role_path), role_name)
+            self._write_specs(
+                self.role_specs_output_path(str(role_path)), self._role_specs[role_name]
+            )

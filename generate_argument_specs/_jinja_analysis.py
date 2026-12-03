@@ -104,7 +104,7 @@ class _UsageVisitor(NodeVisitor):
 
     def visit_Test(self, node, *args, **kwargs):
         protected = set()
-        if not self.require_defined and node.name.rsplit(".", 1)[-1] in {
+        if node.name.rsplit(".", 1)[-1] in {
             "defined",
             "undefined",
         }:
@@ -115,6 +115,14 @@ class _UsageVisitor(NodeVisitor):
             self._visit_scoped([node.node], optional=protected)
         for child in list(node.args) + list(node.kwargs):
             self.visit(child)
+
+    def visit_Output(self, node, *args, **kwargs):
+        self.generic_visit(node, *args, **kwargs)
+        if self.require_defined:
+            for expression in node.nodes:
+                self.usage.required.update(
+                    defined_guards(expression) - self.bound - self.optional
+                )
 
     def visit_And(self, node, *args, **kwargs):
         self.visit(node.left)
@@ -155,14 +163,19 @@ class _UsageVisitor(NodeVisitor):
         branches = []
         fallthrough = set()
         for conditional in [node] + list(node.elif_):
+            test = conditional.test
+            if isinstance(test, nodes.Const):
+                if test.value:
+                    branches.append((conditional.body, fallthrough))
+                    break
+                continue
             self.bound = previous_bound.copy()
             self.optional = previous_optional | fallthrough
-            self.visit(conditional.test)
-            branches.append(
-                (conditional.body, fallthrough | defined_guards(conditional.test))
-            )
-            fallthrough = fallthrough | defined_guards(conditional.test, False)
-        branches.append((node.else_, fallthrough))
+            self.visit(test)
+            branches.append((conditional.body, fallthrough | defined_guards(test)))
+            fallthrough = fallthrough | defined_guards(test, False)
+        else:
+            branches.append((node.else_, fallthrough))
         for body, guards in branches:
             self.bound = previous_bound.copy()
             self.optional = previous_optional | guards
@@ -190,11 +203,17 @@ class _UsageVisitor(NodeVisitor):
     def visit_With(self, node, *args, **kwargs):
         for value in node.values:
             self.visit(value)
-        targets = set()
-        for target in node.targets:
-            if isinstance(target, nodes.Name):
-                targets.add(target.name)
-        self._visit_scoped(node.body, bound=targets)
+        previous_bound = self.bound
+        self.bound = self.bound.copy()
+        try:
+            for target in node.targets:
+                self._bind(target)
+            self._visit_scoped(node.body)
+        finally:
+            self.bound = previous_bound
+
+    def visit_Block(self, node, *args, **kwargs):
+        self._visit_scoped(node.body, bound={"self", "super"})
 
     def _include_template(self, node):
         self.visit(node.template)
@@ -212,6 +231,7 @@ class _UsageVisitor(NodeVisitor):
                     template.value,
                     self.bound if with_context else _GLOBALS,
                     self.optional if with_context else set(),
+                    with_context,
                 )
                 if usage is not None:
                     self.usage.update(usage)

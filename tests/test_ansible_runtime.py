@@ -80,6 +80,86 @@ CASES = {
             msg: "{{ app_message }}"
           when: app_message is defined
     """},
+    "guarded_feature": {"tasks/main.yml": """
+        - ansible.builtin.debug:
+            msg: "{{ feature_config.name }}"
+          when: feature_enabled | default(false)
+    """},
+    "guarded_assert": {"tasks/main.yml": """
+        - ansible.builtin.assert:
+            that: input_value is undefined or input_value == 'allowed'
+    """},
+    "unreachable_inputs": {
+        "vars/main.yml": "internal_value: hello\n",
+        "templates/unused.j2": "{{ unused_value }}",
+        "tasks/main.yml": """
+            - ansible.builtin.debug:
+                msg: "{{ dead_input }}"
+              when: false
+            - block:
+                - ansible.builtin.debug:
+                    msg: "{{ internal_value }}"
+              rescue:
+                - ansible.builtin.debug:
+                    msg: "{{ recovery_input }}"
+        """,
+    },
+    "unused_lazy_var": {"tasks/main.yml": """
+        - ansible.builtin.debug:
+            msg: hello
+          vars:
+            unused_local: "{{ absent_input }}"
+    """},
+    "include_vars": {
+        "vars/data.yml": "loaded_value: hello\n",
+        "tasks/main.yml": """
+            - ansible.builtin.include_vars: data.yml
+            - ansible.builtin.debug:
+                msg: "{{ loaded_value }}"
+            - ansible.builtin.include_vars:
+                file: data.yml
+                name: namespaced
+            - ansible.builtin.debug:
+                msg: "{{ namespaced.loaded_value }}"
+            - ansible.builtin.include_vars: file=data.yml name=from_free_form
+            - ansible.builtin.debug:
+                msg: "{{ from_free_form.loaded_value }}"
+        """,
+    },
+    "mixed_list": {
+        "defaults/main.yml": "app_items: [1, 2, other]\n",
+        "tasks/main.yml": """
+            - ansible.builtin.debug:
+                msg: "{{ app_items }}"
+        """,
+    },
+    "secret_default": {
+        "defaults/main.yml": "api_token: dummy-review-token\napp_port: 8080\n",
+        "tasks/main.yml": "- ansible.builtin.debug:\n    msg: hello\n",
+    },
+    "unused_vault_default": {
+        "defaults/main.yml": """
+            api_token: !vault |
+              $ANSIBLE_VAULT;1.1;AES256
+              1234567890
+            app_port: 8080
+        """,
+        "tasks/main.yml": '- ansible.builtin.debug:\n    msg: "{{ app_port }}"\n',
+    },
+    "short_variable": {
+        "tasks/main.yml": '- ansible.builtin.debug:\n    msg: "{{ x }} {{ role_name }}"\n',
+    },
+    "curated_alias": {
+        "meta/argument_specs.yaml": """
+            argument_specs:
+              main:
+                options:
+                  current_name:
+                    type: str
+                    aliases: [legacy_name]
+        """,
+        "tasks/main.yml": "- ansible.builtin.debug:\n    msg: hello\n",
+    },
     "unknown_types": {"tasks/main.yml": """
         - ansible.builtin.debug:
             msg: "{{ app_config.port }} {{ server_entry }}"
@@ -114,6 +194,10 @@ def test_generated_spec_preserves_working_role_execution(tmp_path, case):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(textwrap.dedent(content), encoding="utf-8")
     playbook = tmp_path / "playbook.yml"
+    role_params = {
+        "short_variable": {"x": "provided"},
+        "curated_alias": {"legacy_name": "provided"},
+    }
     playbook.write_text(
         yaml.safe_dump(
             [
@@ -126,7 +210,7 @@ def test_generated_spec_preserves_working_role_execution(tmp_path, case):
                         "app_servers": ["alpha", "beta"],
                         "runtime_output": str(tmp_path / "rendered.conf"),
                     },
-                    "roles": [case],
+                    "roles": [{"role": case, **role_params.get(case, {})}],
                 }
             ]
         )
@@ -153,6 +237,20 @@ def test_generated_spec_preserves_working_role_execution(tmp_path, case):
         command, env=env, capture_output=True, text=True, timeout=45
     )
     assert generated.returncode == 0, generated.stdout + generated.stderr
+    if case == "unreachable_inputs":
+        assert set(gen.entry_points["main"].options) == {"recovery_input"}
+    if case == "secret_default":
+        failed = subprocess.run(
+            [*command, "-e", "app_port=invalid"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        output = failed.stdout + failed.stderr
+        assert failed.returncode != 0
+        assert "Validation of arguments failed" in output
+        assert "dummy-review-token" not in output
     if case == "template_scope":
         assert (
             (tmp_path / "rendered.conf")

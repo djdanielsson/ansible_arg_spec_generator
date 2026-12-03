@@ -211,7 +211,9 @@ class TestAdversarialRoleFiles:
         nested.mkdir(parents=True)
         (nested / "c.j2").write_text("{{ deep_template_var }}\n")
         (role / "defaults" / "main.yml").write_text("{}\n")
-        (role / "tasks" / "main.yml").write_text("---\n[]\n")
+        (role / "tasks" / "main.yml").write_text(
+            "- template: src=a/b/c.j2 dest=/tmp/app.conf\n"
+        )
 
         gen = ArgumentSpecsGenerator(collection_mode=False)
         gen.process_single_role(str(role), "role")

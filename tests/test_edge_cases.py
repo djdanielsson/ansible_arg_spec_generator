@@ -218,7 +218,7 @@ class TestVariableDetectionEdgeCases:
 ---
 - name: Variables with defaults
   debug:
-    msg: "Processing"
+    msg: "{{ simple_default }} {{ complex_default }} {{ list_default }} {{ dict_default }}"
   vars:
     simple_default: "{{ var1 | default('default_value') }}"
     complex_default: "{{ var2 | default(fallback_var | default('final_default')) }}"
@@ -234,13 +234,15 @@ class TestVariableDetectionEdgeCases:
 
         variables = generator.extract_variables_from_task_file(defaults_file)
 
-        # Check for basic variables that should be extractable
-        basic_vars = {"var1", "var2", "var3", "var4"}  # Simple Jinja2 variables
-
-        found_basic = basic_vars.intersection(variables)
-        assert (
-            len(found_basic) >= 2
-        ), f"Expected to find at least 2 basic variables, found: {found_basic}"
+        assert variables == {
+            "var1",
+            "var2",
+            "var3",
+            "var4",
+            "fallback_var",
+            "default_list",
+            "default_dict",
+        }
 
     def test_variables_in_loop_constructs(self, temp_dir):
         """Test variable extraction from various loop constructs"""
@@ -307,7 +309,7 @@ class TestVariableDetectionEdgeCases:
 
 - name: Include role with variables
   include_role:
-    name: "{{ role_name }}"
+    name: "{{ target_role_name }}"
     tasks_from: "{{ tasks_from | default('main') }}"
   vars:
     role_config: "{{ global_config | combine(local_config) }}"
@@ -328,13 +330,21 @@ class TestVariableDetectionEdgeCases:
 
         variables = generator.extract_variables_from_task_file(include_file)
 
-        # Check for basic include/import variables that should be extractable
-        basic_include_vars = {"tasks_file", "include_var1", "include_var2", "role_name"}
-
-        found_basic = basic_include_vars.intersection(variables)
-        assert (
-            len(found_basic) >= 2
-        ), f"Expected to find at least 2 include variables, found: {found_basic}"
+        assert variables == {
+            "tasks_file",
+            "include_var1",
+            "include_var2",
+            "include_condition",
+            "target_role_name",
+            "tasks_from",
+            "global_config",
+            "local_config",
+            "import_file",
+            "import_enabled",
+            "feature_flag",
+            "playbook_name",
+            "inherited_vars",
+        }
 
 
 class TestMetadataEdgeCases:

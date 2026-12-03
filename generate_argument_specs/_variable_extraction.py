@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Set
 import yaml
 
 from ._constants import _BUILTIN_EXACT, _BUILTIN_PREFIXES, _NON_VARIABLES
+from ._role_yaml import load_role_yaml
 from ._task_analysis import TaskAnalyzer, include_target, walk_tasks
 
 
@@ -17,12 +18,17 @@ class VariableExtractionMixin:
 
     def extract_variables_from_task_file(self, task_file_path: Path) -> Set[str]:
         """Extract external names, respecting task-local and loop bindings."""
-        return TaskAnalyzer(self).analyze_file(Path(task_file_path)).names
+        try:
+            path = Path(task_file_path).resolve()
+        except (OSError, RuntimeError) as error:
+            self.log_verbose(f"Could not resolve task file {task_file_path}: {error}")
+            return set()
+        return TaskAnalyzer(self, task_root=path.parent).analyze_file(path).names
 
     def _analyze_variable_usage_context(self, content: str, task_file_path: Path):
         """Analyze how variables are used in task files to generate better descriptions"""
         try:
-            tasks = yaml.safe_load(content)
+            tasks = load_role_yaml(content)
             if not isinstance(tasks, list):
                 return
 
@@ -168,7 +174,6 @@ class VariableExtractionMixin:
             or "." in var_name
             or " " in var_name
             or var_name.isdigit()
-            or len(var_name) < 2
             or var_name.startswith("_")
         ):
             return False
@@ -186,7 +191,7 @@ class VariableExtractionMixin:
             target = include_target(task)
             if target:
                 path = Path(target)
-                if path.suffix in {".yml", ".yaml"}:
+                if path.suffix in {".yml", ".yaml", ".json"}:
                     path = path.with_suffix("")
                 includes.add(path.as_posix())
         return includes
