@@ -38,6 +38,28 @@ def contains_vault(value, seen=None):
     return any(contains_vault(child, seen) for child in children)
 
 
+def contains_template(value, seen=None):
+    """Recognize computed Ansible defaults, including nested YAML values."""
+    return any(template_strings(value, seen))
+
+
+def template_strings(value, seen=None):
+    if isinstance(value, str):
+        if any(marker in value for marker in ("{{", "{%", "{#")):
+            yield value
+        return
+    if not isinstance(value, (dict, list)):
+        return
+    if seen is None:
+        seen = set()
+    if id(value) in seen:
+        return
+    seen.add(id(value))
+    children = (*value, *value.values()) if isinstance(value, dict) else value
+    for child in children:
+        yield from template_strings(child, seen)
+
+
 def resolve_role_source(path: Path, root: Path) -> Path | None:
     """Resolve a discovered path only if it stays under the selected root."""
     try:

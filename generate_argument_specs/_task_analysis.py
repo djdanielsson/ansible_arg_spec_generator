@@ -5,9 +5,14 @@ import shlex
 from pathlib import Path
 
 import yaml
-from jinja2 import TemplateSyntaxError
+from jinja2 import TemplateSyntaxError, nodes
 
-from ._jinja_analysis import VariableUsage, analyze_jinja, expression_guards
+from ._jinja_analysis import (
+    VariableUsage,
+    analyze_jinja,
+    expression_guards,
+    template_expression,
+)
 from ._role_yaml import load_role_yaml, resolve_role_source
 
 _INCLUDE_MODULES = {"include_tasks", "import_tasks", "include", "import_playbook"}
@@ -84,6 +89,11 @@ class TaskAnalyzer:
         )
         self.cache = {}
         self.template_usage = VariableUsage()
+
+    def is_role_variable(self, name):
+        return self.generator._is_valid_role_variable(
+            name, self.role_dir.name if self.role_dir is not None else ""
+        )
 
     def load(self, path):
         if path not in self.cache:
@@ -257,7 +267,7 @@ class TaskAnalyzer:
                         expression, set(bound) | known, optional, local_vars=local_vars
                     )
                 )
-            return usage.filtered(self.generator._is_valid_role_variable)
+            return usage.filtered(self.is_role_variable)
         usage = self.analyze_tasks(
             tasks,
             path,
@@ -268,14 +278,13 @@ class TaskAnalyzer:
             stack + (path,),
             local_vars,
         )
-        return usage.filtered(self.generator._is_valid_role_variable)
+        return usage.filtered(self.is_role_variable)
 
     def analyze_template(self, path, bound=(), optional=(), stack=(), local_vars=None):
         root = self.templates_dir or path.parent.resolve()
         path = resolve_role_source(path, root)
         if path is None or not path.is_file() or path in stack:
             return VariableUsage()
-        included_usage = VariableUsage()
 
         def load_template(name, child_bound, child_optional, with_context):
             roots = (
@@ -286,16 +295,13 @@ class TaskAnalyzer:
             for directory in roots:
                 child = resolve_role_source(directory / name, root)
                 if child is not None and child.is_file():
-                    included_usage.update(
-                        self.analyze_template(
-                            child,
-                            child_bound,
-                            child_optional,
-                            stack + (path,),
-                            local_vars if with_context else None,
-                        )
+                    return self.analyze_template(
+                        child,
+                        child_bound,
+                        child_optional,
+                        stack + (path,),
+                        local_vars if with_context else None,
                     )
-                    return VariableUsage()
             return None
 
         try:
@@ -308,10 +314,7 @@ class TaskAnalyzer:
                 template_loader=load_template,
                 local_vars=local_vars,
             )
-            usage.update(included_usage)
-            self.template_usage.update(
-                usage.filtered(self.generator._is_valid_role_variable)
-            )
+            self.template_usage.update(usage.filtered(self.is_role_variable))
             return usage
         except (OSError, UnicodeError) as error:
             self.generator.log_verbose(f"Could not read template {path}: {error}")
@@ -406,9 +409,10 @@ class TaskAnalyzer:
             loop = "loop" in task or any(
                 isinstance(key, str) and key.startswith("with_") for key in task
             )
+            loop_usage = VariableUsage()
             for key, value in task.items():
                 if key == "loop" or (isinstance(key, str) and key.startswith("with_")):
-                    usage.update(read(value, scope, optional))
+                    loop_usage.update(read(value, scope, optional))
             registered = task.get("register")
             if task.get("loop") == [] or task.get("with_items") == []:
                 if isinstance(registered, str):
@@ -428,6 +432,7 @@ class TaskAnalyzer:
             conditions = conditions if isinstance(conditions, list) else [conditions]
             conditional_execution = False
             skip_body = False
+            condition_members = set()
             for condition in conditions:
                 if condition is False:
                     skip_body = True
@@ -435,6 +440,7 @@ class TaskAnalyzer:
                 condition_usage = read(condition, scope, guarded, expression=True)
                 if conditional_execution:
                     condition_usage.required.clear()
+                condition_members.update(condition_usage.member_access)
                 usage.update(condition_usage)
                 guarded.update(expression_guards(condition))
                 conditional_execution |= condition is not True
@@ -442,6 +448,10 @@ class TaskAnalyzer:
                 if isinstance(registered, str):
                     known.add(registered)
                 continue
+            # Undefined loop inputs can be skipped by a when guard. Keep
+            # unrelated loop dependencies, which still need values.
+            loop_usage.required.difference_update(guarded)
+            usage.update(loop_usage)
             body = VariableUsage()
             assigned_names = set()
             for key, value in task.items():
@@ -457,7 +467,7 @@ class TaskAnalyzer:
             for key in ("until", "changed_when", "failed_when"):
                 body.update(read(task.get(key), post_scope, guarded, expression=True))
             for key, value in control.items():
-                if key not in {"loop_var", "index_var"}:
+                if key not in {"loop_var", "index_var", "label"}:
                     body.update(
                         read(value, scope, guarded, expression=(key == "break_when"))
                     )
@@ -584,7 +594,24 @@ class TaskAnalyzer:
                 known.add(registered)
             if not conditional_execution:
                 known.update(assigned_names)
-            if conditional_execution:
+            if conditional_execution or (
+                loop and not isinstance(task.get("loop"), list)
+            ):
                 body.required.clear()
+            loop_expression = template_expression(task.get("loop"))
+            if (
+                isinstance(loop_expression, nodes.Name)
+                and loop_expression.name in loop_usage.names
+            ):
+                usage.types[loop_expression.name].add("list")
+                loop_var = control.get("loop_var", "item")
+                if isinstance(loop_var, str) and loop_var in (
+                    body.member_access | condition_members
+                ):
+                    usage.list_of_dicts.add(loop_expression.name)
+            for key, kind in (("no_log", "bool"), ("retries", "int"), ("delay", "int")):
+                expression = template_expression(task.get(key))
+                if isinstance(expression, nodes.Name) and expression.name in body.names:
+                    body.types[expression.name].add(kind)
             usage.update(body)
         return usage

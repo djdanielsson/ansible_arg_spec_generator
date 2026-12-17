@@ -1,6 +1,7 @@
 """Find external Jinja names without evaluating templates or loading plugins."""
 
 from dataclasses import dataclass, field
+from collections import defaultdict
 from typing import Set
 
 from jinja2 import Environment, TemplateSyntaxError, nodes
@@ -8,6 +9,15 @@ from jinja2.visitor import NodeVisitor
 
 _ENVIRONMENT = Environment(extensions=["jinja2.ext.do", "jinja2.ext.loopcontrols"])
 _GLOBALS = set(_ENVIRONMENT.globals) | {"lookup", "query", "q", "undef", "now"}
+_LITERAL_TYPES = {
+    bool: "bool",
+    int: "int",
+    float: "float",
+    str: "str",
+    list: "list",
+    dict: "dict",
+}
+_DEFAULT_FILTERS = {"default", "d"}
 
 
 @dataclass
@@ -16,15 +26,32 @@ class VariableUsage:
 
     names: Set[str] = field(default_factory=set)
     required: Set[str] = field(default_factory=set)
+    member_access: Set[str] = field(default_factory=set)
+    list_of_dicts: Set[str] = field(default_factory=set)
+    types: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
 
     def update(self, other: "VariableUsage") -> None:
         self.names.update(other.names)
         self.required.update(other.required)
+        self.member_access.update(other.member_access)
+        self.list_of_dicts.update(other.list_of_dicts)
+        for name, hints in other.types.items():
+            self.types[name].update(hints)
 
     def filtered(self, predicate) -> "VariableUsage":
         return VariableUsage(
             {name for name in self.names if predicate(name)},
             {name for name in self.required if predicate(name)},
+            self.member_access.copy(),
+            {name for name in self.list_of_dicts if predicate(name)},
+            defaultdict(
+                set,
+                {
+                    name: hints.copy()
+                    for name, hints in self.types.items()
+                    if predicate(name)
+                },
+            ),
         )
 
 
@@ -65,15 +92,21 @@ class _UsageVisitor(NodeVisitor):
         self.template_loader = template_loader
         self.usage = VariableUsage()
 
-    def _visit_scoped(self, body, bound=(), optional=()):
+    def _visit_scoped(self, body, bound=(), optional=(), conditional=False):
         previous_bound, previous_optional = self.bound, self.optional
+        previous_required = self.usage.required
         self.bound = self.bound | set(bound)
         self.optional = self.optional | set(optional)
+        if conditional:
+            self.usage.required = set()
         try:
             for child in body:
                 self.visit(child)
+            if conditional:
+                return self.usage.required
         finally:
             self.bound, self.optional = previous_bound, previous_optional
+            self.usage.required = previous_required
 
     def _bind(self, target):
         if isinstance(target, nodes.Name):
@@ -88,15 +121,45 @@ class _UsageVisitor(NodeVisitor):
             if node.name not in self.optional:
                 self.usage.required.add(node.name)
 
+    def visit_Getattr(self, node, *args, **kwargs):
+        if isinstance(node.node, nodes.Name):
+            self.usage.member_access.add(node.node.name)
+        self.generic_visit(node, *args, **kwargs)
+
+    def visit_Getitem(self, node, *args, **kwargs):
+        if (
+            isinstance(node.node, nodes.Name)
+            and isinstance(node.arg, nodes.Const)
+            and isinstance(node.arg.value, str)
+        ):
+            self.usage.member_access.add(node.node.name)
+        self.generic_visit(node, *args, **kwargs)
+
+    def visit_Call(self, node, *args, **kwargs):
+        # A call such as item.upper() does not make item a mapping.
+        target = node.node
+        if isinstance(target, nodes.Getattr):
+            self.visit(target.node)
+            for child in node.iter_child_nodes(exclude=("node",)):
+                self.visit(child)
+        else:
+            self.generic_visit(node, *args, **kwargs)
+
     def visit_Filter(self, node, *args, **kwargs):
-        protected = set()
-        if node.name.rsplit(".", 1)[-1] in {"default", "d"}:
-            root = root_name(node.node)
-            if root:
-                protected.add(root)
+        is_default = node.name.rsplit(".", 1)[-1] in _DEFAULT_FILTERS
+        root = root_name(node.node) if is_default else None
+        if is_default and isinstance(node.node, nodes.Name) and node.args:
+            hint = expression_type(node.args[0])
+            if hint is not None:
+                self.usage.types[node.node.name].add(hint)
         if node.node is not None:
-            self._visit_scoped([node.node], optional=protected)
-        for child in list(node.args) + list(node.kwargs):
+            self._visit_scoped([node.node], optional={root} if root else ())
+        for index, child in enumerate(node.args):
+            # A plain undefined fallback is valid when the primary value exists
+            # or when a later default handles the result of this filter.
+            fallback = root_name(child) if is_default and index == 0 else None
+            self._visit_scoped([child], optional={fallback} if fallback else ())
+        for child in node.kwargs:
             self.visit(child)
         for child in (node.dyn_args, node.dyn_kwargs):
             if child is not None:
@@ -126,17 +189,39 @@ class _UsageVisitor(NodeVisitor):
 
     def visit_And(self, node, *args, **kwargs):
         self.visit(node.left)
-        self._visit_scoped([node.right], optional=defined_guards(node.left))
+        self._visit_scoped(
+            [node.right],
+            optional=defined_guards(node.left),
+            conditional=not (isinstance(node.left, nodes.Const) and node.left.value),
+        )
 
     def visit_Or(self, node, *args, **kwargs):
         self.visit(node.left)
-        self._visit_scoped([node.right], optional=defined_guards(node.left, False))
+        self._visit_scoped(
+            [node.right],
+            optional=defined_guards(node.left, False),
+            conditional=not (
+                isinstance(node.left, nodes.Const) and not node.left.value
+            ),
+        )
 
     def visit_CondExpr(self, node, *args, **kwargs):
         self.visit(node.test)
-        self._visit_scoped([node.expr1], optional=defined_guards(node.test))
+        if isinstance(node.test, nodes.Const):
+            branch = node.expr1 if node.test.value else node.expr2
+            if branch is not None:
+                self.visit(branch)
+            return
+        left = self._visit_scoped(
+            [node.expr1], optional=defined_guards(node.test), conditional=True
+        )
         if node.expr2 is not None:
-            self._visit_scoped([node.expr2], optional=defined_guards(node.test, False))
+            right = self._visit_scoped(
+                [node.expr2],
+                optional=defined_guards(node.test, False),
+                conditional=True,
+            )
+            self.usage.required.update(left & right)
 
     def visit_Assign(self, node, *args, **kwargs):
         self.visit(node.node)
@@ -154,12 +239,13 @@ class _UsageVisitor(NodeVisitor):
         if isinstance(node.target, nodes.Name):
             targets.add(node.target.name)
         body = ([node.test] if node.test is not None else []) + node.body
-        self._visit_scoped(body, bound=targets | {"loop"})
-        self._visit_scoped(node.else_)
+        self._visit_scoped(body, bound=targets | {"loop"}, conditional=True)
+        self._visit_scoped(node.else_, conditional=True)
 
     def visit_If(self, node, *args, **kwargs):
         previous_bound, previous_optional = self.bound.copy(), self.optional
         branch_bindings = []
+        branch_requirements = []
         branches = []
         fallthrough = set()
         for conditional in [node] + list(node.elif_):
@@ -171,7 +257,7 @@ class _UsageVisitor(NodeVisitor):
                 continue
             self.bound = previous_bound.copy()
             self.optional = previous_optional | fallthrough
-            self.visit(test)
+            self._visit_scoped([test], conditional=conditional is not node)
             branches.append((conditional.body, fallthrough | defined_guards(test)))
             fallthrough = fallthrough | defined_guards(test, False)
         else:
@@ -179,13 +265,18 @@ class _UsageVisitor(NodeVisitor):
         for body, guards in branches:
             self.bound = previous_bound.copy()
             self.optional = previous_optional | guards
+            required = self.usage.required
+            self.usage.required = set()
             for child in body:
                 self.visit(child)
+            branch_requirements.append(self.usage.required)
+            self.usage.required = required
             branch_bindings.append(self.bound)
         # A value assigned in every branch is local after the conditional. A
         # missing branch can still fall back to an incoming context variable.
         self.bound = set.intersection(*branch_bindings)
         self.optional = previous_optional
+        self.usage.required.update(set.intersection(*branch_requirements))
 
     def visit_Macro(self, node, *args, **kwargs):
         self.bound.add(node.name)
@@ -258,6 +349,84 @@ def parse_jinja(content, expression=False):
     if expression and not any(marker in content for marker in ("{{", "{%", "{#")):
         content = "{{ " + content + " }}"
     return _ENVIRONMENT.parse(content)
+
+
+def template_expression(value):
+    """Return the AST for a scalar that consists of one Jinja expression."""
+    if not isinstance(value, str) or not value.lstrip().startswith("{{"):
+        return None
+    try:
+        tree = parse_jinja(value.strip())
+    except TemplateSyntaxError:
+        return None
+    if len(tree.body) == 1 and isinstance(tree.body[0], nodes.Output):
+        parts = tree.body[0].nodes
+        if len(parts) == 1 and not isinstance(parts[0], nodes.TemplateData):
+            return parts[0]
+    return None
+
+
+def expression_type(node):
+    """Infer a result type from literals and recognized filters without evaluating Jinja."""
+    if isinstance(node, nodes.Const):
+        return _LITERAL_TYPES.get(type(node.value))
+    if isinstance(node, nodes.List):
+        return "list"
+    if isinstance(node, nodes.Dict):
+        return "dict"
+    if isinstance(node, nodes.Filter):
+        name = node.name.rsplit(".", 1)[-1]
+        if name in _DEFAULT_FILTERS and node.args:
+            primary = expression_type(node.node)
+            fallback = expression_type(node.args[0])
+            return (
+                primary
+                if fallback is None
+                else fallback if primary in (None, fallback) else None
+            )
+        return {
+            "bool": "bool",
+            "int": "int",
+            "float": "float",
+            "list": "list",
+            "string": "str",
+        }.get(name)
+    if isinstance(node, nodes.CondExpr) and node.expr2 is not None:
+        left = expression_type(node.expr1)
+        return left if left == expression_type(node.expr2) else None
+    return None
+
+
+def may_return_undefined(node, is_unavailable):
+    """Check whether a simple alias or fallback can resolve to an undefined value."""
+    name = root_name(node)
+    if name is not None:
+        return is_unavailable(name)
+    if (
+        isinstance(node, nodes.Filter)
+        and node.name.rsplit(".", 1)[-1] in _DEFAULT_FILTERS
+    ):
+        if not node.args:
+            return False
+        # With the boolean flag, an otherwise available but false value can use
+        # the fallback too.
+        tries_fallback = may_return_undefined(node.node, is_unavailable) or (
+            len(node.args) > 1
+            and not (isinstance(node.args[1], nodes.Const) and not node.args[1].value)
+        )
+        return tries_fallback and may_return_undefined(node.args[0], is_unavailable)
+    if isinstance(node, nodes.CondExpr):
+        positive = defined_guards(node.test)
+        negative = defined_guards(node.test, False)
+        return may_return_undefined(
+            node.expr1, lambda name: name not in positive and is_unavailable(name)
+        ) or (
+            node.expr2 is None
+            or may_return_undefined(
+                node.expr2, lambda name: name not in negative and is_unavailable(name)
+            )
+        )
+    return False
 
 
 def analyze_jinja(

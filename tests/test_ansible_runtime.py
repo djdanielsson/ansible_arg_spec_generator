@@ -36,6 +36,27 @@ CASES = {
         - ansible.builtin.debug:
             msg: "{{ app_message | default('hello') }}"
     """},
+    "chained_defaults_and_optional_loop": {"tasks/main.yml": """
+        - ansible.builtin.debug:
+            msg: "{{ primary_message | default(legacy_message) | default('hello') }}"
+        - ansible.builtin.debug:
+            msg: "{{ item }}"
+          loop: "{{ app_jobs }}"
+          when: app_jobs is defined
+    """},
+    "lazy_role_default": {
+        "defaults/main.yml": """
+            app_tarballs: [example.tar.gz]
+            app_local_sources: "{{ app_sources }}"
+        """,
+        "tasks/main.yml": """
+            - ansible.builtin.debug:
+                msg: "{{ app_local_sources }}"
+              when: app_tarballs | length == 0
+            - ansible.builtin.debug:
+                msg: "{{ app_tarballs }}"
+        """,
+    },
     "task_vars": {"tasks/main.yml": """
         - ansible.builtin.debug:
             msg: "{{ local_value }}"

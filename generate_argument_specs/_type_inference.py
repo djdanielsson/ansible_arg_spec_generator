@@ -4,13 +4,14 @@ Mixin class for type inference and smart description generation.
 
 from typing import Any
 
+from ._jinja_analysis import expression_type, template_expression
 from ._models import (
     ArgumentSpec,
     contains_secret_fields,
     is_secret_name,
     redact_default_description,
 )
-from ._role_yaml import VAULT_VALUE, contains_vault
+from ._role_yaml import VAULT_VALUE, contains_template, contains_vault
 
 
 class TypeInferenceMixin:
@@ -38,6 +39,7 @@ class TypeInferenceMixin:
             no_log = True
         elements = None
         choices = None
+        computed = contains_template(value)
 
         if value is VAULT_VALUE:
             arg_type = "raw"
@@ -52,6 +54,13 @@ class TypeInferenceMixin:
             elements = self._infer_list_element_type(value)
         elif isinstance(value, dict):
             arg_type = "dict"
+        elif isinstance(value, str) and computed:
+            expression = template_expression(value)
+            arg_type = (
+                expression_type(expression) or "raw"
+                if expression is not None
+                else "str"
+            )
         elif isinstance(value, str):
             arg_type = self._infer_string_type(name, value)
         else:
@@ -75,7 +84,9 @@ class TypeInferenceMixin:
             self.log_trace(f"Using existing description for {name}")
         else:
             description = self._generate_smart_description(
-                name, None if secret or contains_vault(value) else value, arg_type
+                name,
+                None if secret or computed or contains_vault(value) else value,
+                arg_type,
             )
         if secret:
             description = redact_default_description(
@@ -103,7 +114,9 @@ class TypeInferenceMixin:
         if required is None:
             required = False
 
-        default = value if value is not None else existing_opt.get("default")
+        default = (
+            value if value is not None and not computed else existing_opt.get("default")
+        )
         if required or existing_opt.get("_prefer_existing_default"):
             default = existing_opt.get("default")
         options = existing_opt.get("options")
@@ -179,6 +192,10 @@ class TypeInferenceMixin:
     def _generate_smart_description(self, name: str, value: Any, arg_type: str) -> str:
         """Generate intelligent descriptions based on variable name, value, and usage context"""
         name_lower = name.lower()
+        if name_lower.endswith("secure_logging"):
+            return self._format_description_by_type(
+                "Hide sensitive task output", value, arg_type
+            )
 
         if name in self.variable_context:
             context_info = self.variable_context[name]

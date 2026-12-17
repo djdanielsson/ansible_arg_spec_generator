@@ -25,13 +25,15 @@ from ._models import (
     ArgumentType,
     EntryPointSpec,
 )
-from ._jinja_analysis import VariableUsage
+from ._jinja_analysis import VariableUsage, may_return_undefined, template_expression
 from ._role_yaml import (
     contains_vault,
+    contains_template,
     dedicated_specs_path,
     find_role_file,
     load_role_yaml,
     resolve_role_source,
+    template_strings,
 )
 from ._task_analysis import TaskAnalyzer, include_target, task_file_key, walk_tasks
 from ._type_inference import TypeInferenceMixin
@@ -54,6 +56,7 @@ class ArgumentSpecsGenerator(
         include_vars: bool = False,
         backup: bool = True,
         exclude_variables: Optional[List[str]] = None,
+        schema_dir: Path | str | None = None,
     ):
         self.entry_points: Dict[str, EntryPointSpec] = {}
         self.collection_mode = collection_mode
@@ -65,6 +68,7 @@ class ArgumentSpecsGenerator(
         self.include_vars = include_vars
         self.backup = backup
         self.exclude_variables = set(exclude_variables or [])
+        self.schema_dir = Path(schema_dir).resolve() if schema_dir is not None else None
         self.current_role = ""
         self.stats = {
             "roles_processed": 0,
@@ -245,6 +249,8 @@ class ArgumentSpecsGenerator(
                 default=(
                     analysis["defaults"][var_name]
                     if in_defaults
+                    and not contains_template(known_value)
+                    and not existing_opt.get("_prefer_existing_default")
                     else existing_opt.get("default")
                 ),
                 choices=existing_opt.get("choices"),
@@ -291,7 +297,9 @@ class ArgumentSpecsGenerator(
 
         version_added = existing_opt.get("version_added")
         if version_added is None and not is_existing:
-            version_added = analysis.get("version", "1.0.0")
+            version_added = analysis.get(
+                "introduced_version", analysis.get("version", "1.0.0")
+            )
 
         no_log = existing_opt.get("no_log")
         if no_log is None and self._should_no_log(var_name):
@@ -359,6 +367,7 @@ class ArgumentSpecsGenerator(
             raise NotADirectoryError(f"Role path is not a directory: {role_path}")
 
         analysis = {
+            "role_name": role_dir.name,
             "defaults": {},
             "vars": {},
             "task_vars": set(),
@@ -379,6 +388,7 @@ class ArgumentSpecsGenerator(
             "meta_description": [],
             "meta_short_description": "",
             "meta_info": {},
+            "dependency_vars": set(),
             "version_info": {},
             "version": "1.0.0",
             "is_collection": False,
@@ -410,6 +420,9 @@ class ArgumentSpecsGenerator(
                     if content:
                         meta_data = load_role_yaml(content)
                         if isinstance(meta_data, dict):
+                            analysis["dependency_vars"] = self._dependency_variables(
+                                role_dir, meta_data
+                            )
                             authors = self._extract_authors_from_meta(meta_data)
                             analysis["authors"] = authors
                             if authors:
@@ -467,9 +480,9 @@ class ArgumentSpecsGenerator(
 
         if analysis.get("defaults"):
             for var_name, default_value in analysis["defaults"].items():
-                if not self._is_valid_role_variable(var_name) or contains_vault(
-                    default_value
-                ):
+                if not self._is_valid_role_variable(
+                    var_name, role_dir.name
+                ) or contains_vault(default_value):
                     continue
                 all_variables[var_name] = {
                     "type": "str",
@@ -482,7 +495,7 @@ class ArgumentSpecsGenerator(
             for var_name, var_value in analysis["vars"].items():
                 if (
                     var_name not in all_variables
-                    and self._is_valid_role_variable(var_name)
+                    and self._is_valid_role_variable(var_name, role_dir.name)
                     and not contains_vault(var_value)
                 ):
                     all_variables[var_name] = {
@@ -656,11 +669,58 @@ class ArgumentSpecsGenerator(
 
         return current
 
+    def _dependency_variables(self, role_dir: Path, meta_data: dict) -> set[str]:
+        """Find defaults and vars supplied by unconditional local role dependencies."""
+        role_dir = role_dir.resolve()
+        roles_dir = role_dir.parent
+        galaxy = find_role_file(roles_dir.parent, "galaxy")
+        galaxy = resolve_role_source(galaxy, roles_dir.parent) if galaxy else None
+        collection = self._safe_load_yaml_file(galaxy) if galaxy else None
+        namespace = (
+            (collection.get("namespace"), collection.get("name"))
+            if isinstance(collection, dict)
+            else ()
+        )
+        seen = {role_dir}
+
+        def visit(metadata):
+            supplied = set()
+            dependencies = metadata.get("dependencies")
+            for dependency in dependencies if isinstance(dependencies, list) else ():
+                name = dependency
+                if isinstance(dependency, dict):
+                    if dependency.get("when", True) is not True:
+                        continue
+                    name = dependency.get("role")
+                if not isinstance(name, str):
+                    continue
+                parts = name.split(".")
+                if not re.fullmatch(r"[a-zA-Z0-9_-]+", parts[-1]):
+                    continue
+                if len(parts) != 1 and tuple(parts[:-1]) != namespace:
+                    continue
+                source = resolve_role_source(roles_dir / parts[-1], roles_dir)
+                if source is None or source in seen or not source.is_dir():
+                    continue
+                seen.add(source)
+                for directory in ("defaults", "vars"):
+                    supplied.update(self._load_yaml_mapping_dir(source / directory))
+                meta = find_role_file(source / "meta", "main")
+                meta = resolve_role_source(meta, source / "meta") if meta else None
+                data = self._safe_load_yaml_file(meta) if meta else None
+                if isinstance(data, dict):
+                    supplied.update(visit(data))
+            return supplied
+
+        return visit(meta_data)
+
     def _analyze_task_files(self, role_dir: Path, analysis: Dict[str, Any]):
         """Discover includes by full path, then analyze each entry point in context."""
         role_dir = role_dir.resolve()
         tasks_dir = role_dir / "tasks"
         analyzer = TaskAnalyzer(self, role_dir)
+        known_defaults = analysis.get("defaults", {})
+        internal = set(analysis.get("dependency_vars", ())) - known_defaults.keys()
         paths = {}
         suffix_priority = {".yml": 0, ".yaml": 1, ".json": 2, "": 3}
         if resolve_role_source(tasks_dir, tasks_dir) is not None and tasks_dir.is_dir():
@@ -691,7 +751,7 @@ class ArgumentSpecsGenerator(
             source = resolve_role_source(path, tasks_dir)
             if source is not None and isinstance(analyzer.load(source)[1], list):
                 sources[key] = source
-        role_vars = (
+        role_vars = internal | (
             set()
             if self.include_vars
             else analysis.get("vars", {}).keys() - analysis.get("defaults", {}).keys()
@@ -733,6 +793,48 @@ class ArgumentSpecsGenerator(
         # Templates have already been analyzed at their call sites with the task
         # scope. Do not reintroduce their bound names through the legacy fallback.
         analysis["template_vars"] = analyzer.template_usage.names
+        default_usages = {}
+        values = analysis.get("vars", {}) | known_defaults
+        available = values.keys() | internal
+        potentially_undefined = set()
+        vaulted = {name for name, value in values.items() if contains_vault(value)}
+        expressions = {}
+        for name, value in values.items():
+            usage = VariableUsage()
+            templates = tuple(template_strings(value))
+            expressions[name] = tuple(
+                template_expression(template) for template in templates
+            )
+            for template in templates:
+                usage.update(analyzer.value_usage(template))
+            default_usages[name] = usage
+            if usage.filtered(analyzer.is_role_variable).required - available:
+                potentially_undefined.add(name)
+        while True:
+
+            def unavailable(name):
+                return analyzer.is_role_variable(name) and (
+                    name not in available or name in potentially_undefined
+                )
+
+            unsafe = {
+                name
+                for name, usage in default_usages.items()
+                if usage.required & potentially_undefined
+                or any(
+                    may_return_undefined(expr, unavailable)
+                    for expr in expressions[name]
+                )
+            } - potentially_undefined
+            encrypted = {
+                name for name, usage in default_usages.items() if usage.names & vaulted
+            } - vaulted
+            if not unsafe and not encrypted:
+                break
+            potentially_undefined.update(unsafe)
+            vaulted.update(encrypted)
+        analysis["default_usages"] = default_usages
+        analysis["unsafe_defaults"] = potentially_undefined | vaulted
 
     def _determine_entry_points(
         self, task_files: List[Path], all_included_files: set, analysis: Dict[str, Any]
@@ -987,8 +1089,45 @@ class ArgumentSpecsGenerator(
                 f"Existing options for entry point: {list(existing_options.keys())}"
             )
 
-        for var_name, var_value in analysis["defaults"].items():
-            if not self._is_valid_role_variable(var_name):
+        task_usage = analysis.get("entry_point_usage", {}).get(
+            entry_point_name, VariableUsage()
+        )
+        defaults = {
+            name: value
+            for name, value in analysis["defaults"].items()
+            if entry_point_name == "main" or name in task_usage.names
+        }
+        default_usage = VariableUsage()
+        analyzed_values = defaults.keys()
+        if self.include_vars:
+            analyzed_values = analyzed_values | {
+                name
+                for name in analysis["vars"]
+                if entry_point_name == "main" or name in task_usage.names
+            }
+        for name in analyzed_values:
+            default_usage.update(
+                analysis.get("default_usages", {}).get(name, VariableUsage())
+            )
+        internal = (
+            analysis["defaults"].keys()
+            | analysis.get("vars", {}).keys()
+            | analysis.get("dependency_vars", set())
+        )
+        default_usage = default_usage.filtered(
+            lambda name: name not in internal
+            and self._is_valid_role_variable(name, analysis.get("role_name", ""))
+        )
+        usage = VariableUsage()
+        usage.update(task_usage)
+        default_usage.required.clear()
+        usage.update(default_usage)
+        version = analysis.get("introduced_version", analysis["version"])
+
+        for var_name, var_value in defaults.items():
+            if not self._is_valid_role_variable(
+                var_name, analysis.get("role_name", "")
+            ):
                 continue
             existing_opt = existing_options.get(var_name, {})
             existing_desc = existing_opt.get("description")
@@ -1006,14 +1145,18 @@ class ArgumentSpecsGenerator(
                 existing_desc,
                 existing_version,
                 is_existing,
-                analysis["version"],
+                version,
                 existing_opt=existing_opt,
             )
             entry_point.options[var_name] = arg_spec
 
         if self.include_vars:
             for var_name, var_value in analysis["vars"].items():
-                if not self._is_valid_role_variable(var_name):
+                if not self._is_valid_role_variable(
+                    var_name, analysis.get("role_name", "")
+                ):
+                    continue
+                if entry_point_name != "main" and var_name not in usage.names:
                     continue
                 if var_name in entry_point.options:
                     continue
@@ -1027,7 +1170,7 @@ class ArgumentSpecsGenerator(
                     existing_desc,
                     existing_version,
                     is_existing,
-                    analysis["version"],
+                    version,
                     existing_opt=existing_opt,
                 )
                 if not existing_desc:
@@ -1038,7 +1181,6 @@ class ArgumentSpecsGenerator(
                 entry_point.options[var_name] = arg_spec
 
         if "entry_point_usage" in analysis:
-            usage = analysis["entry_point_usage"].get(entry_point_name, VariableUsage())
             scoped_analysis = dict(analysis, optional_vars=usage.names - usage.required)
             for var_name in sorted(usage.names):
                 if var_name not in entry_point.options:
@@ -1046,7 +1188,7 @@ class ArgumentSpecsGenerator(
                         var_name,
                         scoped_analysis,
                         existing_options.get(var_name, {}),
-                        f"Variable used in {entry_point_name} entry point",
+                        self._generate_smart_description(var_name, None, "raw"),
                     )
         else:
             self._add_entry_point_variables(
@@ -1081,21 +1223,39 @@ class ArgumentSpecsGenerator(
             self.log_debug(f"Preserved existing option not rediscovered: {opt_name}")
 
         for name, spec in entry_point.options.items():
+            if spec.options and spec.type == "list" and spec.elements is None:
+                spec.elements = "dict"
             if name in existing_options:
                 original = existing_options[name]
                 spec.required_explicit = "required" in original
                 spec.extra_fields = {
                     key: value
                     for key, value in original.items()
-                    if key not in OPTION_FIELDS and key != "_existing"
+                    if key not in OPTION_FIELDS
+                    and key not in {"_existing", "_prefer_existing_default"}
                 }
+                continue
+            hints = usage.types.get(name, ())
+            if len(hints) == 1 and (
+                contains_template(defaults.get(name))
+                or (name not in defaults and spec.type == "raw")
+            ):
+                spec.type = next(iter(hints))
+            if (
+                spec.type == "list"
+                and spec.elements is None
+                and name in usage.list_of_dicts
+            ):
+                spec.elements = "dict"
 
         # Ansible eagerly resolves values of declared options during validation.
         # An inferred option would require Vault access even when the role never
         # consumes that variable. Keep explicitly curated options.
         for values in (analysis["defaults"], analysis["vars"]):
             for name, value in values.items():
-                if name not in existing_options and contains_vault(value):
+                if name not in existing_options and (
+                    contains_vault(value) or name in analysis.get("unsafe_defaults", ())
+                ):
                     entry_point.options.pop(name, None)
 
         return entry_point
@@ -1114,6 +1274,21 @@ class ArgumentSpecsGenerator(
         analysis = self.analyze_role_structure(role_path)
 
         existing_specs = self.load_existing_specs(role_path, strict=True)
+        analysis["introduced_version"] = analysis["version"] if existing_specs else None
+        schema_specs, exclusions, infer = self._load_schema(role_name)
+        if infer:
+            for key, schema_entry in schema_specs.items():
+                existing = existing_specs.get(key, {})
+                existing_specs[key] = {
+                    **existing,
+                    **schema_entry,
+                    "options": {
+                        **existing.get("options", {}),
+                        **schema_entry.get("options", {}),
+                    },
+                }
+        else:
+            existing_specs = schema_specs
         if existing_specs:
             self.log_verbose(
                 f"Loaded existing specs for entry points: {list(existing_specs.keys())}"
@@ -1123,7 +1298,8 @@ class ArgumentSpecsGenerator(
 
         self.entry_points.clear()
 
-        entry_names = dict.fromkeys((*analysis["entry_points"], *existing_specs))
+        inferred_entries = analysis["entry_points"] if infer else ()
+        entry_names = dict.fromkeys((*inferred_entries, *existing_specs))
         for entry_point_name in entry_names:
             existing_entry_specs = existing_specs.get(entry_point_name, {})
             if existing_entry_specs:
@@ -1136,7 +1312,7 @@ class ArgumentSpecsGenerator(
                     f"Entry point '{entry_point_name}' has no existing specs"
                 )
 
-            if entry_point_name in analysis["entry_points"]:
+            if entry_point_name in inferred_entries:
                 entry_point = self._create_entry_point_spec(
                     entry_point_name, role_name, analysis, existing_entry_specs
                 )
@@ -1144,6 +1320,8 @@ class ArgumentSpecsGenerator(
                 entry_point = EntryPointSpec.from_existing_dict(
                     entry_point_name, existing_entry_specs
                 )
+            for name in exclusions:
+                entry_point.options.pop(name, None)
             self.add_entry_point(entry_point)
 
         if self.collection_mode:
@@ -1163,15 +1341,15 @@ class ArgumentSpecsGenerator(
         for entry_point_name in entry_names:
             if entry_point_name in self.entry_points:
                 entry_point = self.entry_points[entry_point_name]
-                for var_name, arg_spec in entry_point.options.items():
+                prior_options = existing_specs.get(entry_point_name, {}).get(
+                    "options", {}
+                )
+                for var_name in entry_point.options:
                     total_vars += 1
-                    if arg_spec.version_added:
-                        if arg_spec.version_added == analysis["version"]:
-                            new_vars += 1
-                        else:
-                            existing_vars += 1
-                    else:
+                    if var_name in prior_options:
                         existing_vars += 1
+                    else:
+                        new_vars += 1
 
         self.stats["total_variables"] += total_vars
         self.stats["new_variables"] += new_vars
@@ -1179,8 +1357,40 @@ class ArgumentSpecsGenerator(
 
         if total_vars > 0:
             self.log_verbose(
-                f"Version tracking: {new_vars} new variables, {existing_vars} existing variables"
+                f"Option tracking: {new_vars} new variables, {existing_vars} existing variables"
             )
+
+    def _load_schema(self, role_name):
+        if self.schema_dir is None:
+            return {}, (), True
+        if not self.schema_dir.is_dir():
+            raise ConfigError(f"Schema directory does not exist: {self.schema_dir}")
+        path = self.schema_dir / f"{role_name}.yml"
+        if not path.exists():
+            return {}, (), True
+        if resolve_role_source(path, self.schema_dir) is None:
+            raise ConfigError(f"Schema file is outside the schema directory: {path}")
+        try:
+            with path.open(encoding="utf-8") as stream:
+                document = load_role_yaml(stream)
+            self._parse_specs_document(document)
+            exclusions = document.get("exclude_variables", [])
+            if not isinstance(exclusions, list) or not all(
+                isinstance(name, str) for name in exclusions
+            ):
+                raise ValueError("exclude_variables must be a list of names")
+            infer = document.get("infer", True)
+            if not isinstance(infer, bool):
+                raise ValueError("infer must be a boolean")
+            entries = self._mark_existing_options(document)
+            if infer:
+                for entry in entries.values():
+                    for option in entry["options"].values():
+                        if "default" in option:
+                            option["_prefer_existing_default"] = True
+            return entries, exclusions, infer
+        except (OSError, UnicodeError, yaml.YAMLError, ValueError) as error:
+            raise ConfigError(f"Could not load schema from {path}: {error}") from error
 
     def _read_role_specs(self, role_dir: Path):
         """Read the argument specs Ansible will use, if the role defines any."""
@@ -1223,6 +1433,10 @@ class ArgumentSpecsGenerator(
             self.log_verbose(message)
             return {}
 
+        return self._mark_existing_options(document)
+
+    @staticmethod
+    def _mark_existing_options(document):
         return {
             name: {
                 **entry,
