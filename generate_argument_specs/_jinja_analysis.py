@@ -18,6 +18,7 @@ _LITERAL_TYPES = {
     dict: "dict",
 }
 _DEFAULT_FILTERS = {"default", "d"}
+FieldPath = tuple[str | None, ...]  # None represents an element of a list.
 
 
 @dataclass
@@ -29,12 +30,16 @@ class VariableUsage:
     member_access: Set[str] = field(default_factory=set)
     list_of_dicts: Set[str] = field(default_factory=set)
     types: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
+    fields: set[FieldPath] = field(default_factory=set)
+    required_fields: set[FieldPath] = field(default_factory=set)
 
     def update(self, other: "VariableUsage") -> None:
         self.names.update(other.names)
         self.required.update(other.required)
         self.member_access.update(other.member_access)
         self.list_of_dicts.update(other.list_of_dicts)
+        self.fields.update(other.fields)
+        self.required_fields.update(other.required_fields)
         for name, hints in other.types.items():
             self.types[name].update(hints)
 
@@ -52,6 +57,8 @@ class VariableUsage:
                     if predicate(name)
                 },
             ),
+            {path for path in self.fields if predicate(path[0])},
+            {path for path in self.required_fields if predicate(path[0])},
         )
 
 
@@ -84,33 +91,50 @@ def defined_guards(node, truth=True) -> Set[str]:
 
 class _UsageVisitor(NodeVisitor):
     def __init__(
-        self, bound=(), optional=(), require_defined=False, template_loader=None
+        self,
+        bound=(),
+        optional=(),
+        require_defined=False,
+        template_loader=None,
+        field_sources=None,
     ):
         self.bound = set(bound) | _GLOBALS
         self.optional = set(optional)
         self.require_defined = require_defined
         self.template_loader = template_loader
         self.usage = VariableUsage()
+        self.field_sources = dict(field_sources or {})
 
-    def _visit_scoped(self, body, bound=(), optional=(), conditional=False):
+    def _visit_scoped(
+        self, body, bound=(), optional=(), conditional=False, field_sources=None
+    ):
         previous_bound, previous_optional = self.bound, self.optional
         previous_required = self.usage.required
+        previous_fields = self.usage.required_fields
+        previous_sources = self.field_sources
         self.bound = self.bound | set(bound)
         self.optional = self.optional | set(optional)
+        self.field_sources = {
+            name: path for name, path in previous_sources.items() if name not in bound
+        } | (field_sources or {})
         if conditional:
             self.usage.required = set()
+            self.usage.required_fields = set()
         try:
             for child in body:
                 self.visit(child)
             if conditional:
-                return self.usage.required
+                return self.usage.required, self.usage.required_fields
         finally:
             self.bound, self.optional = previous_bound, previous_optional
             self.usage.required = previous_required
+            self.usage.required_fields = previous_fields
+            self.field_sources = previous_sources
 
     def _bind(self, target):
         if isinstance(target, nodes.Name):
             self.bound.add(target.name)
+            self.field_sources.pop(target.name, None)
         elif isinstance(target, (nodes.Tuple, nodes.List)):
             for item in target.items:
                 self._bind(item)
@@ -124,6 +148,7 @@ class _UsageVisitor(NodeVisitor):
     def visit_Getattr(self, node, *args, **kwargs):
         if isinstance(node.node, nodes.Name):
             self.usage.member_access.add(node.node.name)
+        self._record_field(node)
         self.generic_visit(node, *args, **kwargs)
 
     def visit_Getitem(self, node, *args, **kwargs):
@@ -133,7 +158,31 @@ class _UsageVisitor(NodeVisitor):
             and isinstance(node.arg.value, str)
         ):
             self.usage.member_access.add(node.node.name)
+        self._record_field(node)
         self.generic_visit(node, *args, **kwargs)
+
+    def _field_path(self, node):
+        if isinstance(node, nodes.Name):
+            if node.name in self.field_sources:
+                return self.field_sources[node.name]
+            return (node.name,) if node.name not in self.bound else None
+        if isinstance(node, nodes.Getattr):
+            key = node.attr
+        elif isinstance(node, nodes.Getitem) and isinstance(node.arg, nodes.Const):
+            key = node.arg.value
+        else:
+            return None
+        if not isinstance(key, str) or not key:
+            return None
+        path = self._field_path(node.node)
+        return (*path, key) if path is not None else None
+
+    def _record_field(self, node):
+        path = self._field_path(node)
+        if path is not None:
+            self.usage.fields.add(path)
+            if root_name(node) not in self.optional:
+                self.usage.required_fields.add(path)
 
     def visit_Call(self, node, *args, **kwargs):
         # A call such as item.upper() does not make item a mapping.
@@ -212,20 +261,24 @@ class _UsageVisitor(NodeVisitor):
             if branch is not None:
                 self.visit(branch)
             return
-        left = self._visit_scoped(
+        left, left_fields = self._visit_scoped(
             [node.expr1], optional=defined_guards(node.test), conditional=True
         )
         if node.expr2 is not None:
-            right = self._visit_scoped(
+            right, right_fields = self._visit_scoped(
                 [node.expr2],
                 optional=defined_guards(node.test, False),
                 conditional=True,
             )
             self.usage.required.update(left & right)
+            self.usage.required_fields.update(left_fields & right_fields)
 
     def visit_Assign(self, node, *args, **kwargs):
+        path = self._field_path(node.node)
         self.visit(node.node)
         self._bind(node.target)
+        if path is not None and isinstance(node.target, nodes.Name):
+            self.field_sources[node.target.name] = path
 
     def visit_AssignBlock(self, node, *args, **kwargs):
         self._visit_scoped(node.body)
@@ -238,14 +291,38 @@ class _UsageVisitor(NodeVisitor):
         targets = {name.name for name in node.target.find_all(nodes.Name)}
         if isinstance(node.target, nodes.Name):
             targets.add(node.target.name)
+        iterator = node.iter
+        if (
+            isinstance(iterator, nodes.Filter)
+            and iterator.name.rsplit(".", 1)[-1] in _DEFAULT_FILTERS
+            and iterator.args
+            and isinstance(iterator.args[0], nodes.List)
+            and not iterator.args[0].items
+        ):
+            iterator = iterator.node
+        path = self._field_path(iterator)
+        sources = {}
+        if isinstance(node.target, nodes.Name) and path is not None:
+            sources[node.target.name] = (*path, None)
         body = ([node.test] if node.test is not None else []) + node.body
-        self._visit_scoped(body, bound=targets | {"loop"}, conditional=True)
+        _, required = self._visit_scoped(
+            body, bound=targets | {"loop"}, conditional=True, field_sources=sources
+        )
+        early_exit = next(node.find_all((nodes.Break, nodes.Continue)), None)
+        if sources and node.test is None and early_exit is None:
+            prefix = sources[node.target.name]
+            self.usage.required_fields.update(
+                field for field in required if field[: len(prefix)] == prefix
+            )
         self._visit_scoped(node.else_, conditional=True)
 
     def visit_If(self, node, *args, **kwargs):
         previous_bound, previous_optional = self.bound.copy(), self.optional
+        previous_sources = self.field_sources.copy()
         branch_bindings = []
         branch_requirements = []
+        branch_fields = []
+        branch_sources = []
         branches = []
         fallthrough = set()
         for conditional in [node] + list(node.elif_):
@@ -265,25 +342,41 @@ class _UsageVisitor(NodeVisitor):
         for body, guards in branches:
             self.bound = previous_bound.copy()
             self.optional = previous_optional | guards
+            self.field_sources = previous_sources.copy()
             required = self.usage.required
+            required_fields = self.usage.required_fields
             self.usage.required = set()
+            self.usage.required_fields = set()
             for child in body:
                 self.visit(child)
             branch_requirements.append(self.usage.required)
+            branch_fields.append(self.usage.required_fields)
+            branch_sources.append(self.field_sources)
             self.usage.required = required
+            self.usage.required_fields = required_fields
             branch_bindings.append(self.bound)
         # A value assigned in every branch is local after the conditional. A
         # missing branch can still fall back to an incoming context variable.
         self.bound = set.intersection(*branch_bindings)
         self.optional = previous_optional
         self.usage.required.update(set.intersection(*branch_requirements))
+        self.usage.required_fields.update(set.intersection(*branch_fields))
+        self.field_sources = {
+            name: path
+            for name, path in previous_sources.items()
+            if all(source.get(name) == path for source in branch_sources)
+        }
 
     def visit_Macro(self, node, *args, **kwargs):
         self.bound.add(node.name)
-        self._visit_scoped(
+        self.field_sources.pop(node.name, None)
+        required, _ = self._visit_scoped(
             list(node.defaults) + node.body,
             bound={arg.name for arg in node.args} | {"varargs", "kwargs", "caller"},
+            conditional=True,
         )
+        # A macro definition does not guarantee its field reads will execute.
+        self.usage.required.update(required)
 
     def visit_CallBlock(self, node, *args, **kwargs):
         self.visit(node.call)
@@ -295,13 +388,16 @@ class _UsageVisitor(NodeVisitor):
         for value in node.values:
             self.visit(value)
         previous_bound = self.bound
+        previous_sources = self.field_sources
         self.bound = self.bound.copy()
+        self.field_sources = self.field_sources.copy()
         try:
             for target in node.targets:
                 self._bind(target)
             self._visit_scoped(node.body)
         finally:
             self.bound = previous_bound
+            self.field_sources = previous_sources
 
     def visit_Block(self, node, *args, **kwargs):
         self._visit_scoped(node.body, bound={"self", "super"})
@@ -323,6 +419,7 @@ class _UsageVisitor(NodeVisitor):
                     self.bound if with_context else _GLOBALS,
                     self.optional if with_context else set(),
                     with_context,
+                    self.field_sources if with_context else {},
                 )
                 if usage is not None:
                     self.usage.update(usage)
@@ -436,9 +533,12 @@ def analyze_jinja(
     expression=False,
     require_defined=False,
     template_loader=None,
+    field_sources=None,
 ):
     tree = parse_jinja(content, expression)
-    visitor = _UsageVisitor(bound, optional, require_defined, template_loader)
+    visitor = _UsageVisitor(
+        bound, optional, require_defined, template_loader, field_sources
+    )
     visitor.visit(tree)
     return visitor.usage
 

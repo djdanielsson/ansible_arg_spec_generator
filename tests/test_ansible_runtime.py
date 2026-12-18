@@ -279,3 +279,77 @@ def test_generated_spec_preserves_working_role_execution(tmp_path, case):
             .strip()
             .endswith("hello hello hello")
         )
+
+
+@pytest.mark.parametrize(
+    "strict, item, error",
+    [
+        (
+            False,
+            {"name": "example", "url": "https://example.test", "extra": True},
+            None,
+        ),
+        (True, {"name": "example", "url": "https://example.test"}, None),
+        (True, {"name": "example"}, "missing required arguments: url"),
+        (
+            True,
+            {"name": "example", "url": "https://example.test", "extra": True},
+            "servers.extra",
+        ),
+    ],
+)
+def test_inferred_template_fields_with_real_ansible(tmp_path, strict, item, error):
+    role = tmp_path / "roles" / "servers"
+    (role / "tasks").mkdir(parents=True)
+    (role / "defaults").mkdir()
+    (role / "templates").mkdir()
+    (role / "defaults/main.yml").write_text("servers: []\n", encoding="utf-8")
+    (role / "tasks/main.yml").write_text(
+        '- ansible.builtin.template:\n    src: servers.j2\n    dest: "{{ output_file }}"\n',
+        encoding="utf-8",
+    )
+    (role / "templates/servers.j2").write_text(
+        "{% for server in servers %}{{ server.name }} {{ server.url }}\n{% endfor %}",
+        encoding="utf-8",
+    )
+    gen = ArgumentSpecsGenerator(infer_nested_options=strict)
+    gen.process_collection(str(tmp_path))
+
+    rendered = tmp_path / "servers.conf"
+    playbook = tmp_path / "playbook.yml"
+    playbook.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "hosts": "localhost",
+                    "connection": "local",
+                    "gather_facts": False,
+                    "vars": {"servers": [item], "output_file": str(rendered)},
+                    "roles": ["servers"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env = dict(
+        os.environ,
+        ANSIBLE_LOCAL_TEMP=str(tmp_path / "controller_tmp"),
+        ANSIBLE_REMOTE_TEMP=str(tmp_path / "target_tmp"),
+        ANSIBLE_NOCOLOR="1",
+    )
+    result = subprocess.run(
+        [ANSIBLE_PLAYBOOK, "-i", "localhost,", str(playbook)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    output = result.stdout + result.stderr
+    if error is not None:
+        assert result.returncode != 0
+        assert "Validation of arguments failed" in output
+        assert error in output
+        assert not rendered.exists()
+    else:
+        assert result.returncode == 0, output
+        assert rendered.read_text().strip() == "example https://example.test"

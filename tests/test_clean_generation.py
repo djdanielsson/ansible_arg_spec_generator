@@ -196,3 +196,126 @@ def test_existing_current_version_and_new_option_are_counted_by_membership(tmp_p
     generator.process_collection(str(tmp_path))
     assert generator.stats["new_variables"] == 0
     assert generator.stats["existing_variables"] == 2
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_role_source_describes_nested_fields_and_can_validate_them(tmp_path, strict):
+    write_files(
+        tmp_path,
+        {
+            "roles/source/defaults/main.yml": """
+                servers: []
+                sections: []
+                workers:
+                  - {name: worker, extension: true}
+                features: {}
+            """,
+            "roles/source/tasks/main.yml": """
+                - ansible.builtin.template:
+                    src: config.j2
+                    dest: /workspace/example.conf
+                - ansible.builtin.include_tasks: worker.yml
+                  loop: "{{ workers }}"
+                  loop_control:
+                    loop_var: worker
+                - ansible.builtin.debug:
+                    msg: "{{ features['deploy'] | default(false) }}"
+            """,
+            "roles/source/tasks/worker.yml": """
+                - ansible.builtin.debug:
+                    msg: "{{ worker.name }} {{ worker.port | default(443) }}"
+            """,
+            "roles/source/templates/config.j2": """
+                {% for section in sections %}
+                {{ section.header }}
+                {% for pair in section.keypairs | default([]) %}
+                {{ pair.key }}={{ pair.value }}
+                {% endfor %}
+                {% endfor %}
+                {% for server in servers %}
+                {% include 'server.j2' %}
+                {% if server.auth_url is defined %}
+                {{ server.auth_url }}
+                {% endif %}
+                {% if server.enabled | default(false) %}
+                {{ server.private_key }}
+                {% endif %}
+                {% for server in ['literal'] %}{{ server.upper() }}{% endfor %}
+                {% endfor %}
+            """,
+            "roles/source/templates/server.j2": (
+                "{% set record = server %}{{ record.name }} {{ server['url'] }}\n"
+            ),
+        },
+    )
+    generator = ArgumentSpecsGenerator(infer_nested_options=strict)
+    generator.process_collection(str(tmp_path))
+    path = tmp_path / "roles/source/meta/argument_specs.yml"
+    options = yaml.safe_load(path.read_text())["argument_specs"]["main"]["options"]
+
+    if not strict:
+        assert "options" not in options["servers"]
+        assert "[].name (required)" in options["servers"]["description"]
+        assert "[].auth_url (optional)" in options["servers"]["description"]
+        assert "[].keypairs[].key (required)" in options["sections"]["description"]
+        assert "[].name (required)" in options["workers"]["description"]
+        assert "deploy (optional)" in options["features"]["description"]
+        generator.infer_nested_options = True
+        generator.process_collection(str(tmp_path))
+        rewritten = yaml.safe_load(path.read_text())["argument_specs"]["main"][
+            "options"
+        ]
+        assert rewritten["servers"]["options"]["name"]["required"]
+        assert rewritten["servers"]["options"]["url"]["required"]
+        return
+
+    servers = options["servers"]["options"]
+    assert set(servers) == {"name", "url", "auth_url", "enabled", "private_key"}
+    assert servers["name"]["required"]
+    assert servers["url"]["required"]
+    assert "required" not in servers["auth_url"]
+    assert "required" not in servers["private_key"]
+    assert servers["private_key"]["no_log"]
+    assert options["servers"]["elements"] == "dict"
+    sections = options["sections"]["options"]
+    assert sections["header"]["required"]
+    keypairs = sections["keypairs"]
+    assert "required" not in keypairs
+    assert keypairs["type"] == "list" and keypairs["elements"] == "dict"
+    assert keypairs["options"]["key"]["required"]
+    assert keypairs["options"]["value"]["required"]
+    workers = options["workers"]["options"]
+    assert workers["name"]["required"]
+    assert "required" not in workers["port"]
+    assert "extension" in workers
+    assert set(options["features"]["options"]) == {"deploy"}
+
+
+def test_guarded_and_filtered_loops_do_not_require_body_fields(tmp_path):
+    write_files(
+        tmp_path,
+        {
+            "roles/demo/tasks/main.yml": """
+                - ansible.builtin.template:
+                    src: app.j2
+                    dest: /workspace/example.conf
+                - ansible.builtin.debug:
+                    msg: "{{ item.id }}"
+                  loop: "{{ hosts }}"
+                  when: item.active | default(false)
+            """,
+            "roles/demo/templates/app.j2": """
+                {% for server in servers if server.enabled | default(false) %}
+                {{ server.id }}
+                {% endfor %}
+                {% for host in aliases %}
+                {% if host.disabled | default(false) %}{% continue %}{% endif %}
+                {{ host.id }}
+                {% endfor %}
+            """,
+        },
+    )
+    gen = ArgumentSpecsGenerator(infer_nested_options=True)
+    gen.process_collection(str(tmp_path))
+    for name in ("hosts", "servers", "aliases"):
+        assert not gen.entry_points["main"].options[name].options["id"].required

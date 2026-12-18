@@ -121,6 +121,7 @@ ansible-argument-spec-generator --quiet
 | `--validate-only` | Validate existing specs without generating |
 | `--include-vars` | Include variables from `vars/` as options (off by default) |
 | `--schema-dir DIR` | Read optional curated schemas from `DIR/<role>.yml` in collection mode |
+| `--infer-nested-options` | Turn inferred nested fields into strict Ansible validation in collection mode |
 | `--exclude-variable NAME` | Omit an argument, including an existing stale option; repeat for multiple names |
 | `--no-backup` | Skip timestamped `.bak` backup before overwrite |
 | `--dry-run` | Preview output without writing files |
@@ -221,6 +222,27 @@ Types come primarily from default values:
 - Secret-like names (`password`, `token`, `secret`, …) get `no_log: true`. Generated specs omit defaults for these options and for options marked `no_log`.
 - Variables with inline `!vault` values stay out of inferred options so validation does not decrypt them before the role uses them. Curated options are preserved without copying encrypted defaults.
 - Task and template inputs without type evidence use `raw`. Existing curated types take precedence.
+
+### Nested fields inferred from role code
+
+The generator documents named fields read directly in tasks and Jinja
+templates, including named fields on items in direct list loops. For example,
+a template that loops over `servers` and uses `server.name` will document
+`[].name` as required per item. Reads protected by a fallback or a conditional
+can appear as optional. Field values without stronger type evidence use `raw`.
+
+Use `--infer-nested-options` when generating a fresh spec to turn these field
+descriptions into Ansible `options` with validation:
+
+```bash
+generate-argument-spec --role example --infer-nested-options
+```
+
+Ansible rejects extra keys in a mapping with nested `options`. Review the
+inferred keys before enabling strict validation for roles that accept additional
+metadata or pass arbitrary mappings through to modules. By default, the
+generator documents the fields and allows extra keys. Existing nested schemas
+take precedence in either mode.
 
 ### Variable Filtering
 

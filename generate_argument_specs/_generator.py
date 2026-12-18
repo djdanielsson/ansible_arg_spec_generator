@@ -25,6 +25,7 @@ from ._models import (
     ArgumentType,
     EntryPointSpec,
 )
+from ._nested_options import apply_nested_fields
 from ._jinja_analysis import VariableUsage, may_return_undefined, template_expression
 from ._role_yaml import (
     contains_vault,
@@ -57,6 +58,7 @@ class ArgumentSpecsGenerator(
         backup: bool = True,
         exclude_variables: Optional[List[str]] = None,
         schema_dir: Path | str | None = None,
+        infer_nested_options: bool = False,
     ):
         self.entry_points: Dict[str, EntryPointSpec] = {}
         self.collection_mode = collection_mode
@@ -69,6 +71,7 @@ class ArgumentSpecsGenerator(
         self.backup = backup
         self.exclude_variables = set(exclude_variables or [])
         self.schema_dir = Path(schema_dir).resolve() if schema_dir is not None else None
+        self.infer_nested_options = infer_nested_options
         self.current_role = ""
         self.stats = {
             "roles_processed": 0,
@@ -1247,6 +1250,32 @@ class ArgumentSpecsGenerator(
                 and name in usage.list_of_dicts
             ):
                 spec.elements = "dict"
+
+        fields_by_option = {}
+        required_by_option = {}
+        for observed, grouped in (
+            (task_usage.fields, fields_by_option),
+            (task_usage.required_fields, required_by_option),
+        ):
+            for name, *path in observed:
+                grouped.setdefault(name, set()).add(tuple(path))
+        for name, fields in fields_by_option.items():
+            spec = entry_point.options.get(name)
+            if spec is None:
+                continue
+            if name in existing_options and (
+                not self.infer_nested_options
+                or spec.type not in {"list", "dict"}
+                or "options" in existing_options[name]
+            ):
+                continue
+            apply_nested_fields(
+                spec,
+                fields,
+                required_by_option.get(name, set()),
+                self._lookup_known_value(name, analysis),
+                self.infer_nested_options,
+            )
 
         # Ansible eagerly resolves values of declared options during validation.
         # An inferred option would require Vault access even when the role never
