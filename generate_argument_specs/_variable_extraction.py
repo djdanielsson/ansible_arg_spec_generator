@@ -159,14 +159,20 @@ class VariableExtractionMixin:
         )
         self.variable_context[var_name][context_key] = context
 
-    def _is_valid_role_variable(self, var_name: str) -> bool:
+    def _is_valid_role_variable(self, var_name: str, role_name: str = "") -> bool:
         """Check if a variable name is a valid role variable (not built-in)"""
         if not var_name or not isinstance(var_name, str):
             return False
 
         lowered = var_name.lower()
         if (
-            any(var_name.startswith(prefix) for prefix in _BUILTIN_PREFIXES)
+            (
+                any(var_name.startswith(prefix) for prefix in _BUILTIN_PREFIXES)
+                and not (
+                    role_name.startswith("ansible_")
+                    and var_name.startswith(f"{role_name}_")
+                )
+            )
             or lowered in _BUILTIN_EXACT
             or lowered in _NON_VARIABLES
             or "(" in var_name

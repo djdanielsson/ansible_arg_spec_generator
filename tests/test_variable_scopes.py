@@ -230,7 +230,7 @@ def test_fallback_does_not_require_input(build_role, expression):
     assert gen.entry_points["main"].options["app_message"].required is False
 
 
-def test_fallback_variable_is_required_and_unguarded_use_wins(build_role):
+def test_fallback_variable_is_optional_and_unguarded_use_wins(build_role):
     gen = build_role({"tasks/main.yml": """
         - debug:
             msg: "{{ app_message | default(app_fallback) }}"
@@ -241,7 +241,23 @@ def test_fallback_variable_is_required_and_unguarded_use_wins(build_role):
         name
         for name, option in gen.entry_points["main"].options.items()
         if option.required
-    } == {"app_message", "app_fallback"}
+    } == {"app_message"}
+
+
+@pytest.mark.parametrize(
+    "expression, required",
+    [
+        ("{{ app_primary if app_enabled else app_fallback }}", {"app_enabled"}),
+        (
+            "{{ app_shared.name if app_enabled else app_shared.port }}",
+            {"app_enabled", "app_shared"},
+        ),
+        ("{{ app_enabled and app_value }}", {"app_enabled"}),
+        ("{{ false or app_fallback }}", {"app_fallback"}),
+    ],
+)
+def test_only_unconditional_expression_inputs_are_required(expression, required):
+    assert analyze_jinja(expression).required == required
 
 
 @pytest.mark.parametrize(
@@ -460,7 +476,8 @@ def test_jinja_include_inherits_lexical_loop_scope(build_role):
         }
     )
     assert set(gen.entry_points["main"].options) == {"app_servers", "app_suffix"}
-    assert all(option.required for option in gen.entry_points["main"].options.values())
+    assert gen.entry_points["main"].options["app_servers"].required
+    assert not gen.entry_points["main"].options["app_suffix"].required
 
 
 def test_jinja_conditional_assignments_do_not_hide_other_branches():
@@ -468,7 +485,7 @@ def test_jinja_conditional_assignments_do_not_hide_other_branches():
         "{% if app_enabled %}{% set local_value = 'hello' %}{% else %}{{ local_value }}{% endif %}"
     )
     assert usage.names == {"app_enabled", "local_value"}
-    assert usage.required == usage.names
+    assert usage.required == {"app_enabled"}
 
 
 def test_jinja_assignment_in_all_branches_is_local():

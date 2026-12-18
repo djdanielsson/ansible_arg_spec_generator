@@ -18,7 +18,7 @@ A Python tool that automatically generates `argument_specs.yml` files for Ansibl
 - **Multiple Entry Points**: Supports roles with multiple task entry points
 - **Spec Preservation**: Keeps curated types, choices, conditionals, and `no_log` on regenerate
 - **Safe Writes**: Timestamped `.bak` backups before overwrite (disable with `--no-backup`)
-- **Version Tracking**: Automatically adds `version_added` for newly discovered variables
+- **Version Tracking**: Adds `version_added` to new options when updating existing specs and preserves explicitly supplied versions
 - **Validation**: Checks types, required/default conflicts, choices, elements, and conditionals
 
 ## Installation
@@ -120,6 +120,8 @@ ansible-argument-spec-generator --quiet
 | `--output FILE` | Output file path (default: meta/argument_specs.yml) |
 | `--validate-only` | Validate existing specs without generating |
 | `--include-vars` | Include variables from `vars/` as options (off by default) |
+| `--schema-dir DIR` | Read optional curated schemas from `DIR/<role>.yml` in collection mode |
+| `--infer-nested-options` | Turn inferred nested fields into strict Ansible validation in collection mode |
 | `--exclude-variable NAME` | Omit an argument, including an existing stale option; repeat for multiple names |
 | `--no-backup` | Skip timestamped `.bak` backup before overwrite |
 | `--dry-run` | Preview output without writing files |
@@ -215,9 +217,36 @@ Types come primarily from default values:
 - Python `bool` / `int` / `float` / `list` / `dict` → matching Ansible types
 - Path-like names (`*_path`, `*_dir`, …) with path-like values → `type: path`
 - List element types are inferred only when all default items share a supported type
+- A direct list loop that reads named fields from its items can also supply evidence for dictionary elements
+- A Jinja default can provide type evidence, such as the integer fallback in `default(50)`. Generated specs omit computed defaults and leave their evaluation to the role.
 - Secret-like names (`password`, `token`, `secret`, …) get `no_log: true`. Generated specs omit defaults for these options and for options marked `no_log`.
 - Variables with inline `!vault` values stay out of inferred options so validation does not decrypt them before the role uses them. Curated options are preserved without copying encrypted defaults.
-- Task/template inputs without a known value use `raw`, so lists and dictionaries are not incorrectly validated as strings; existing curated types take precedence
+- Task and template inputs without type evidence use `raw`. Existing curated types take precedence.
+
+### Nested fields inferred from role code
+
+The generator documents named fields read directly in tasks and Jinja
+templates, including items in list loops and simple task loops that select
+between two input lists. For example,
+a template that loops over `servers` and uses `server.name` will document
+`[].name` as required per item. Reads protected by a fallback or a conditional
+can appear as optional. Field values without stronger type evidence use `raw`.
+A fallback such as `item.organization.name | default(item.organization)`
+keeps the field open to both a mapping and a scalar value.
+
+Use `--infer-nested-options` when generating a fresh spec to turn these field
+descriptions into Ansible `options` with validation:
+
+```bash
+generate-argument-spec --role example --infer-nested-options
+```
+
+Ansible rejects extra keys in a mapping with nested `options`. Strict
+generation allows additional keys shown in role defaults and YAML fixtures
+under `tests/configs/` or `tests/vars/`. Fixture values never become defaults
+or required fields. A role that accepts arbitrary keys can use the default
+documentation mode, which keeps mappings open. Existing nested schemas take
+precedence in either mode.
 
 ### Variable Filtering
 
@@ -239,6 +268,44 @@ Existing curated `required` settings take precedence.
 
 Regeneration preserves curated entry points, options, and metadata from
 the role's argument specs, including specs embedded in `meta/main.yml`.
+When discovering role options in collection mode without an existing spec, the
+generator leaves introduction versions unset. It cannot date an option from the
+role's current source.
+
+### Curated schema for clean generation
+
+Keep a separate schema when you need to rebuild files from scratch and retain
+exact nested options, choices, descriptions, or version history. Pass
+`--schema-dir path/to/schemas` when generating a collection. The directory can
+contain one YAML file named `<role>.yml` per role. It uses the Ansible
+`argument_specs` structure, with optional `exclude_variables` for names produced
+at runtime or used internally:
+
+```yaml
+argument_specs:
+  main:
+    short_description: Configure application servers
+    options:
+      servers:
+        type: list
+        elements: dict
+        version_added: "1.2.0"
+        options:
+          name:
+            type: str
+            required: true
+          state:
+            type: str
+            choices: [present, absent]
+exclude_variables:
+  - collected_results
+```
+
+Schema entries are combined with inferred options and take precedence for
+overlapping declarations. Set `infer: false` to generate only the entries and
+options in that role's schema. With an empty `argument_specs` mapping and
+`infer: false`, no spec is written for that role.
+
 Remove known stale arguments explicitly:
 
 ```bash

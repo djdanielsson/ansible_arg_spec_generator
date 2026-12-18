@@ -33,9 +33,20 @@ ENTRY_FIELDS = {
 
 
 def is_secret_name(name):
-    return isinstance(name, str) and any(
-        marker in name.lower() for marker in _SECRET_NAME_MARKERS
-    )
+    if not isinstance(name, str):
+        return False
+    name = name.lower()
+    if (name.startswith("assign_") and "_credentials_to_" in name) or name.endswith(
+        (
+            "_secure_logging",
+            "_async_delay",
+            "_async_retries",
+            "_async_timeout",
+            "_loop_delay",
+        )
+    ):
+        return False
+    return any(marker in name for marker in _SECRET_NAME_MARKERS)
 
 
 def redact_default_description(description, value):
@@ -196,7 +207,8 @@ class ArgumentSpec:
             extra_fields={
                 key: value
                 for key, value in data.items()
-                if key not in OPTION_FIELDS and key != "_existing"
+                if key not in OPTION_FIELDS
+                and key not in {"_existing", "_prefer_existing_default"}
             },
         )
 

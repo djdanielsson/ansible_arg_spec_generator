@@ -153,6 +153,17 @@ Examples:
         metavar="FILE",
         help="Generate specs from a configuration file (single role mode only)",
     )
+    parser.add_argument(
+        "--schema-dir",
+        type=Path,
+        metavar="DIR",
+        help="Read optional curated schema files named <role>.yml when generating collection specs",
+    )
+    parser.add_argument(
+        "--infer-nested-options",
+        action="store_true",
+        help="Validate inferred nested fields and reject undeclared keys in those mappings",
+    )
 
     parser.add_argument(
         "--entry-point",
@@ -240,6 +251,14 @@ Examples:
     )
 
     args = parser.parse_args()
+    if args.schema_dir and (args.single_role or args.validate_only or args.list_roles):
+        parser.error("--schema-dir is only available when generating collection specs")
+    if args.infer_nested_options and (
+        args.single_role or args.validate_only or args.list_roles
+    ):
+        parser.error(
+            "--infer-nested-options is only available when generating collection specs"
+        )
 
     quiet = args.quiet
     if quiet:
@@ -283,6 +302,8 @@ Examples:
         include_vars=args.include_vars,
         backup=not args.no_backup,
         exclude_variables=args.exclude_variable,
+        schema_dir=args.schema_dir,
+        infer_nested_options=args.infer_nested_options,
     )
 
     try:

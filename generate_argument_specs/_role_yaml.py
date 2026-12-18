@@ -24,6 +24,34 @@ def load_role_yaml(stream):
     return yaml.load(stream, Loader=RoleLoader)
 
 
+def role_example_values(role_dir):
+    """Read conventional role input fixtures as examples without evaluating them."""
+    examples = {}
+    tests_dir = role_dir.resolve() / "tests"
+    for name in ("configs", "vars"):
+        directory = tests_dir / name
+        if resolve_role_source(directory, directory) is None:
+            continue
+        for path in sorted(directory.rglob("*")):
+            if path.suffix not in _EXTENSIONS or not path.is_file():
+                continue
+            if any(part.startswith(".") for part in path.relative_to(directory).parts):
+                continue
+            source = resolve_role_source(path, directory)
+            if source is None:
+                continue
+            try:
+                with source.open(encoding="utf-8") as stream:
+                    data = load_role_yaml(stream)
+            except (OSError, UnicodeError, yaml.YAMLError):
+                continue
+            if isinstance(data, dict):
+                for key, value in data.items():
+                    if isinstance(key, str):
+                        examples.setdefault(key, []).append(value)
+    return examples
+
+
 def contains_vault(value, seen=None):
     if value is VAULT_VALUE:
         return True
@@ -36,6 +64,28 @@ def contains_vault(value, seen=None):
     seen.add(id(value))
     children = (*value, *value.values()) if isinstance(value, dict) else value
     return any(contains_vault(child, seen) for child in children)
+
+
+def contains_template(value, seen=None):
+    """Recognize computed Ansible defaults, including nested YAML values."""
+    return any(template_strings(value, seen))
+
+
+def template_strings(value, seen=None):
+    if isinstance(value, str):
+        if any(marker in value for marker in ("{{", "{%", "{#")):
+            yield value
+        return
+    if not isinstance(value, (dict, list)):
+        return
+    if seen is None:
+        seen = set()
+    if id(value) in seen:
+        return
+    seen.add(id(value))
+    children = (*value, *value.values()) if isinstance(value, dict) else value
+    for child in children:
+        yield from template_strings(child, seen)
 
 
 def resolve_role_source(path: Path, root: Path) -> Path | None:
