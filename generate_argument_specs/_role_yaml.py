@@ -24,6 +24,34 @@ def load_role_yaml(stream):
     return yaml.load(stream, Loader=RoleLoader)
 
 
+def role_example_values(role_dir):
+    """Read conventional role input fixtures as examples without evaluating them."""
+    examples = {}
+    tests_dir = role_dir.resolve() / "tests"
+    for name in ("configs", "vars"):
+        directory = tests_dir / name
+        if resolve_role_source(directory, directory) is None:
+            continue
+        for path in sorted(directory.rglob("*")):
+            if path.suffix not in _EXTENSIONS or not path.is_file():
+                continue
+            if any(part.startswith(".") for part in path.relative_to(directory).parts):
+                continue
+            source = resolve_role_source(path, directory)
+            if source is None:
+                continue
+            try:
+                with source.open(encoding="utf-8") as stream:
+                    data = load_role_yaml(stream)
+            except (OSError, UnicodeError, yaml.YAMLError):
+                continue
+            if isinstance(data, dict):
+                for key, value in data.items():
+                    if isinstance(key, str):
+                        examples.setdefault(key, []).append(value)
+    return examples
+
+
 def contains_vault(value, seen=None):
     if value is VAULT_VALUE:
         return True

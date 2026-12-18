@@ -226,10 +226,13 @@ Types come primarily from default values:
 ### Nested fields inferred from role code
 
 The generator documents named fields read directly in tasks and Jinja
-templates, including named fields on items in direct list loops. For example,
+templates, including items in list loops and simple task loops that select
+between two input lists. For example,
 a template that loops over `servers` and uses `server.name` will document
 `[].name` as required per item. Reads protected by a fallback or a conditional
 can appear as optional. Field values without stronger type evidence use `raw`.
+A fallback such as `item.organization.name | default(item.organization)`
+keeps the field open to both a mapping and a scalar value.
 
 Use `--infer-nested-options` when generating a fresh spec to turn these field
 descriptions into Ansible `options` with validation:
@@ -238,11 +241,12 @@ descriptions into Ansible `options` with validation:
 generate-argument-spec --role example --infer-nested-options
 ```
 
-Ansible rejects extra keys in a mapping with nested `options`. Review the
-inferred keys before enabling strict validation for roles that accept additional
-metadata or pass arbitrary mappings through to modules. By default, the
-generator documents the fields and allows extra keys. Existing nested schemas
-take precedence in either mode.
+Ansible rejects extra keys in a mapping with nested `options`. Strict
+generation allows additional keys shown in role defaults and YAML fixtures
+under `tests/configs/` or `tests/vars/`. Fixture values never become defaults
+or required fields. A role that accepts arbitrary keys can use the default
+documentation mode, which keeps mappings open. Existing nested schemas take
+precedence in either mode.
 
 ### Variable Filtering
 

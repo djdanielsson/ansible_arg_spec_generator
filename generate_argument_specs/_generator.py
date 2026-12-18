@@ -34,6 +34,7 @@ from ._role_yaml import (
     find_role_file,
     load_role_yaml,
     resolve_role_source,
+    role_example_values,
     template_strings,
 )
 from ._task_analysis import TaskAnalyzer, include_target, task_file_key, walk_tasks
@@ -411,6 +412,8 @@ class ArgumentSpecsGenerator(
         # Analyze defaults/*.yml and vars/*.yml
         analysis["defaults"] = self._load_yaml_mapping_dir(role_dir / "defaults")
         analysis["vars"] = self._load_yaml_mapping_dir(role_dir / "vars")
+        if self.infer_nested_options:
+            analysis["examples"] = role_example_values(role_dir)
 
         # Analyze meta/main.yml for author information
         meta_file = find_role_file(role_dir / "meta", "main")
@@ -1253,9 +1256,11 @@ class ArgumentSpecsGenerator(
 
         fields_by_option = {}
         required_by_option = {}
+        open_by_option = {}
         for observed, grouped in (
             (task_usage.fields, fields_by_option),
             (task_usage.required_fields, required_by_option),
+            (task_usage.open_fields, open_by_option),
         ):
             for name, *path in observed:
                 grouped.setdefault(name, set()).add(tuple(path))
@@ -1273,7 +1278,9 @@ class ArgumentSpecsGenerator(
                 spec,
                 fields,
                 required_by_option.get(name, set()),
+                open_by_option.get(name, set()),
                 self._lookup_known_value(name, analysis),
+                analysis.get("examples", {}).get(name, ()),
                 self.infer_nested_options,
             )
 

@@ -11,6 +11,7 @@ from ._jinja_analysis import (
     VariableUsage,
     analyze_jinja,
     expression_guards,
+    loop_inputs,
     template_expression,
 )
 from ._role_yaml import load_role_yaml, resolve_role_source
@@ -238,6 +239,9 @@ class TaskAnalyzer:
         usage.required_fields = {
             path for path in usage.required_fields if path[0] not in references
         }
+        usage.open_fields = {
+            path for path in usage.open_fields if path[0] not in references
+        }
         for name in references:
             dependencies = self.value_usage(
                 local_vars[name],
@@ -462,7 +466,11 @@ class TaskAnalyzer:
                 continue
             control = task.get("loop_control", {})
             control = control if isinstance(control, dict) else {}
-            loop_expression = template_expression(task.get("loop"))
+            loop_names = tuple(
+                name
+                for name in (loop_inputs(template_expression(task.get("loop"))) or ())
+                if name in loop_usage.names and name not in local_vars
+            )
             item_source = None
             if loop:
                 loop_var = control.get("loop_var", "item")
@@ -473,12 +481,8 @@ class TaskAnalyzer:
                 for name in (loop_var, index_var):
                     if isinstance(name, str):
                         field_sources.pop(name, None)
-                if (
-                    isinstance(loop_var, str)
-                    and isinstance(loop_expression, nodes.Name)
-                    and loop_expression.name in loop_usage.names
-                ):
-                    item_source = (loop_expression.name, None)
+                if isinstance(loop_var, str) and loop_names:
+                    item_source = (loop_names[0], None)
                     field_sources[loop_var] = item_source
 
             guarded = set(optional)
@@ -495,6 +499,8 @@ class TaskAnalyzer:
                 if conditional_execution:
                     condition_usage.required.clear()
                     condition_usage.required_fields.clear()
+                if item_source is not None and len(loop_names) > 1:
+                    condition_usage.mirror_item_fields(item_source, loop_names[1:])
                 condition_members.update(condition_usage.member_access)
                 usage.update(condition_usage)
                 guarded.update(expression_guards(condition))
@@ -666,16 +672,13 @@ class TaskAnalyzer:
                     and item_source is not None
                     and path[: len(item_source)] == item_source
                 }
-            if (
-                isinstance(loop_expression, nodes.Name)
-                and loop_expression.name in loop_usage.names
-            ):
-                usage.types[loop_expression.name].add("list")
-                loop_var = control.get("loop_var", "item")
-                if isinstance(loop_var, str) and loop_var in (
-                    body.member_access | condition_members
-                ):
-                    usage.list_of_dicts.add(loop_expression.name)
+            if item_source is not None:
+                if len(loop_names) > 1:
+                    body.mirror_item_fields(item_source, loop_names[1:])
+                for name in loop_names:
+                    usage.types[name].add("list")
+                if loop_var in (body.member_access | condition_members):
+                    usage.list_of_dicts.update(loop_names)
             for key, kind in (("no_log", "bool"), ("retries", "int"), ("delay", "int")):
                 expression = template_expression(task.get(key))
                 if isinstance(expression, nodes.Name) and expression.name in body.names:

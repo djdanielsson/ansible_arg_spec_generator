@@ -7,6 +7,8 @@ from typing import Set
 from jinja2 import Environment, TemplateSyntaxError, nodes
 from jinja2.visitor import NodeVisitor
 
+from ._role_yaml import contains_template
+
 _ENVIRONMENT = Environment(extensions=["jinja2.ext.do", "jinja2.ext.loopcontrols"])
 _GLOBALS = set(_ENVIRONMENT.globals) | {"lookup", "query", "q", "undef", "now"}
 _LITERAL_TYPES = {
@@ -32,6 +34,7 @@ class VariableUsage:
     types: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     fields: set[FieldPath] = field(default_factory=set)
     required_fields: set[FieldPath] = field(default_factory=set)
+    open_fields: set[FieldPath] = field(default_factory=set)
 
     def update(self, other: "VariableUsage") -> None:
         self.names.update(other.names)
@@ -40,8 +43,18 @@ class VariableUsage:
         self.list_of_dicts.update(other.list_of_dicts)
         self.fields.update(other.fields)
         self.required_fields.update(other.required_fields)
+        self.open_fields.update(other.open_fields)
         for name, hints in other.types.items():
             self.types[name].update(hints)
+
+    def mirror_item_fields(self, source: FieldPath, alternatives: tuple[str, ...]):
+        """Copy the current loop's field evidence to its other input lists."""
+        size = len(source)
+        for fields in (self.fields, self.required_fields, self.open_fields):
+            suffixes = {path[size:] for path in fields if path[:size] == source}
+            fields.update(
+                (name, None, *suffix) for name in alternatives for suffix in suffixes
+            )
 
     def filtered(self, predicate) -> "VariableUsage":
         return VariableUsage(
@@ -59,6 +72,7 @@ class VariableUsage:
             ),
             {path for path in self.fields if predicate(path[0])},
             {path for path in self.required_fields if predicate(path[0])},
+            {path for path in self.open_fields if predicate(path[0])},
         )
 
 
@@ -172,7 +186,7 @@ class _UsageVisitor(NodeVisitor):
             key = node.arg.value
         else:
             return None
-        if not isinstance(key, str) or not key:
+        if not isinstance(key, str) or not key or contains_template(key):
             return None
         path = self._field_path(node.node)
         return (*path, key) if path is not None else None
@@ -183,6 +197,18 @@ class _UsageVisitor(NodeVisitor):
             self.usage.fields.add(path)
             if root_name(node) not in self.optional:
                 self.usage.required_fields.add(path)
+
+    def _ancestor_fallback(self, primary, fallback):
+        primary_path = self._field_path(primary)
+        fallback_path = self._field_path(fallback)
+        if (
+            primary_path is not None
+            and fallback_path is not None
+            and len(fallback_path) < len(primary_path)
+            and primary_path[: len(fallback_path)] == fallback_path
+        ):
+            return fallback_path
+        return None
 
     def visit_Call(self, node, *args, **kwargs):
         # A call such as item.upper() does not make item a mapping.
@@ -195,8 +221,30 @@ class _UsageVisitor(NodeVisitor):
             self.generic_visit(node, *args, **kwargs)
 
     def visit_Filter(self, node, *args, **kwargs):
-        is_default = node.name.rsplit(".", 1)[-1] in _DEFAULT_FILTERS
+        filter_name = node.name.rsplit(".", 1)[-1]
+        is_default = filter_name in _DEFAULT_FILTERS
         root = root_name(node.node) if is_default else None
+        if is_default and node.args:
+            fallback = node.args[0]
+            while isinstance(fallback, nodes.Filter) and fallback.name.rsplit(".", 1)[
+                -1
+            ] in (_DEFAULT_FILTERS | {"mandatory"}):
+                fallback = fallback.node
+            # A member lookup can fall back to the whole value, for example
+            # item.organization.name | default(item.organization).
+            alternate = self._ancestor_fallback(node.node, fallback)
+            if alternate is not None:
+                self.usage.open_fields.add(alternate)
+        if (
+            filter_name == "mandatory"
+            and isinstance(node.node, nodes.Filter)
+            and node.node.name.rsplit(".", 1)[-1] in _DEFAULT_FILTERS
+            and node.node.args
+        ):
+            fallback = node.node.args[0]
+            alternate = self._ancestor_fallback(node.node.node, fallback)
+            if alternate is not None and root_name(fallback) not in self.optional:
+                self.usage.required_fields.add(alternate)
         if is_default and isinstance(node.node, nodes.Name) and node.args:
             hint = expression_type(node.args[0])
             if hint is not None:
@@ -261,6 +309,10 @@ class _UsageVisitor(NodeVisitor):
             if branch is not None:
                 self.visit(branch)
             return
+        for primary, fallback in ((node.expr1, node.expr2), (node.expr2, node.expr1)):
+            alternate = self._ancestor_fallback(primary, fallback)
+            if alternate is not None:
+                self.usage.open_fields.add(alternate)
         left, left_fields = self._visit_scoped(
             [node.expr1], optional=defined_guards(node.test), conditional=True
         )
@@ -461,6 +513,28 @@ def template_expression(value):
         if len(parts) == 1 and not isinstance(parts[0], nodes.TemplateData):
             return parts[0]
     return None
+
+
+def loop_inputs(node):
+    """Recognize direct loop lists and simple alternatives to those lists."""
+    if isinstance(node, nodes.Name):
+        return (node.name,)
+    if isinstance(node, nodes.List) and not node.items:
+        return ()
+    if isinstance(node, nodes.CondExpr):
+        alternatives = (node.expr1, node.expr2)
+    elif (
+        isinstance(node, nodes.Filter)
+        and node.name.rsplit(".", 1)[-1] in _DEFAULT_FILTERS
+        and node.args
+    ):
+        alternatives = (node.node, node.args[0])
+    else:
+        return None
+    left, right = map(loop_inputs, alternatives)
+    if left is None or right is None:
+        return None
+    return tuple(dict.fromkeys((*left, *right)))
 
 
 def expression_type(node):

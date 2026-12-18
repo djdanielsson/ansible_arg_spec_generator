@@ -225,6 +225,13 @@ def test_role_source_describes_nested_fields_and_can_validate_them(tmp_path, str
                 - ansible.builtin.debug:
                     msg: "{{ worker.name }} {{ worker.port | default(443) }}"
             """,
+            "roles/source/tests/configs/sample.yml": """
+                servers:
+                  - name: example
+                    url: https://example.test
+                    extra_setting: fixture-only-value
+                    "{{ dynamic_key }}": ignored
+            """,
             "roles/source/templates/config.j2": """
                 {% for section in sections %}
                 {{ section.header }}
@@ -270,7 +277,15 @@ def test_role_source_describes_nested_fields_and_can_validate_them(tmp_path, str
         return
 
     servers = options["servers"]["options"]
-    assert set(servers) == {"name", "url", "auth_url", "enabled", "private_key"}
+    assert set(servers) == {
+        "name",
+        "url",
+        "auth_url",
+        "enabled",
+        "private_key",
+        "extra_setting",
+    }
+    assert servers["extra_setting"] == {"type": "raw"}
     assert servers["name"]["required"]
     assert servers["url"]["required"]
     assert "required" not in servers["auth_url"]
@@ -319,3 +334,67 @@ def test_guarded_and_filtered_loops_do_not_require_body_fields(tmp_path):
     gen.process_collection(str(tmp_path))
     for name in ("hosts", "servers", "aliases"):
         assert not gen.entry_points["main"].options[name].options["id"].required
+
+
+def test_inferred_fields_allow_scalar_and_mapping_fallbacks(tmp_path):
+    write_files(
+        tmp_path,
+        {
+            "roles/demo/defaults/main.yml": "teams: []\n",
+            "roles/demo/tasks/main.yml": """
+                - ansible.builtin.debug:
+                    msg:
+                      - "{{ item.organization.name | default(item.organization) | mandatory }}"
+                      - "{{ item.environment.name | default(item.environment | default(omit)) }}"
+                      - "{{ item.project.name if item.project is mapping else item.project }}"
+                      - "{{ item.contact.email }}"
+                  loop: "{{ teams }}"
+            """,
+        },
+    )
+    gen = ArgumentSpecsGenerator(infer_nested_options=True)
+    gen.process_collection(str(tmp_path))
+    options = gen.entry_points["main"].options["teams"].options
+    for name in ("organization", "environment", "project"):
+        assert options[name].type == "raw"
+        assert options[name].options is None
+    assert options["organization"].required
+    assert not options["environment"].required
+    assert options["contact"].options["email"].required
+
+
+@pytest.mark.parametrize(
+    "loop_expression",
+    [
+        "legacy_records if legacy_records is defined else records",
+        "legacy_records | default(records)",
+    ],
+)
+def test_aliased_task_loops_infer_fields_for_both_inputs(tmp_path, loop_expression):
+    write_files(
+        tmp_path,
+        {
+            "roles/demo/defaults/main.yml": "records: []\n",
+            "roles/demo/tasks/main.yml": """
+                - ansible.builtin.debug:
+                    msg:
+                      - "{{ entry.name | mandatory }}"
+                      - "{{ entry.organization.name | default(entry.organization | mandatory) }}"
+                  loop: "{{ LOOP_EXPRESSION }}"
+                  loop_control:
+                    loop_var: entry
+            """.replace(
+                "LOOP_EXPRESSION", loop_expression
+            ),
+        },
+    )
+    gen = ArgumentSpecsGenerator(infer_nested_options=True)
+    gen.process_collection(str(tmp_path))
+    options = gen.entry_points["main"].options
+    for name in ("records", "legacy_records"):
+        spec = options[name]
+        assert spec.type == "list" and spec.elements == "dict"
+        assert spec.options["name"].required
+        assert spec.options["organization"].type == "raw"
+        assert spec.options["organization"].options is None
+        assert not spec.required
