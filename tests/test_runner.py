@@ -12,21 +12,21 @@ import time
 from pathlib import Path
 
 
+def discover_test_modules(test_dir: Path):
+    """Discover every pytest test module in the tests directory."""
+    return sorted(
+        path.name
+        for path in test_dir.glob("test_*.py")
+        if path.name != Path(__file__).name
+    )
+
+
 def run_tests():
     """Run all tests and return results"""
     test_results = {}
     test_dir = Path(__file__).parent
 
-    # List of test modules to run
-    test_modules = [
-        "test_basic.py",
-        "test_argument_spec.py",
-        "test_generator_core.py",
-        "test_variable_extraction.py",
-        "test_integration.py",
-        "test_edge_cases.py",
-        "test_type_inference.py",
-    ]
+    test_modules = discover_test_modules(test_dir)
 
     print("🧪 Running ansible-argument-spec-generator test suite")
     print("=" * 60)

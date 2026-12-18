@@ -204,6 +204,7 @@ The tool automatically extracts variables from multiple sources:
 - **Defaults**: Ansible's selected `defaults/main.yml`, `main.yaml`, `main.json`, or extensionless `main` file; a `defaults/main/` directory loads its supported files recursively
 - **Vars** (optional): the selected `vars/main` file or directory, using the same rules as defaults
 - **Task Files**: Jinja expressions, conditionals, loops, asserts, environment, tags, and static includes/imports (including nested paths and blocks)
+- **Handler Files**: `handlers/main.yml` (and `.yaml`, `.json`, or extensionless equivalents) is analyzed with the same scope rules; handler-only inputs are documented as optional
 - **Templates**: Jinja2 variables in templates referenced by role tasks, including static template includes
 - **Multiple Entry Points**: standalone task files not included by others (plus `main`)
 
@@ -304,7 +305,8 @@ exclude_variables:
 Schema entries are combined with inferred options and take precedence for
 overlapping declarations. Set `infer: false` to generate only the entries and
 options in that role's schema. With an empty `argument_specs` mapping and
-`infer: false`, no spec is written for that role.
+`infer: false`, no new spec is created for that role; an existing dedicated
+spec file is cleared to an empty `argument_specs` mapping.
 
 Remove known stale arguments explicitly:
 

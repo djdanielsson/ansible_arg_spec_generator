@@ -793,8 +793,24 @@ class ArgumentSpecsGenerator(
                 else VariableUsage()
             )
         analysis["entry_point_usage"] = entry_usage
-        analysis["task_vars"] = set().union(
-            *(usage.names for usage in entry_usage.values())
+        handler_usage = VariableUsage()
+        handlers_dir = role_dir / "handlers"
+        handler_path = find_role_file(handlers_dir, "main")
+        if handler_path is not None:
+            handler_path = resolve_role_source(handler_path, handlers_dir)
+        if handler_path is not None:
+            handler_analyzer = TaskAnalyzer(self, role_dir, tasks_dir=handlers_dir)
+            if isinstance(handler_analyzer.load(handler_path)[1], list):
+                handler_usage = handler_analyzer.analyze_file(
+                    handler_path, bound=role_vars
+                )
+                handler_usage.required.clear()
+                handler_usage.required_fields.clear()
+                analyzer.template_usage.update(handler_analyzer.template_usage)
+        analysis["handler_usage"] = handler_usage
+        analysis["task_vars"] = (
+            set().union(*(usage.names for usage in entry_usage.values()))
+            | handler_usage.names
         )
         # Templates have already been analyzed at their call sites with the task
         # scope. Do not reintroduce their bound names through the legacy fallback.
@@ -1099,6 +1115,15 @@ class ArgumentSpecsGenerator(
         task_usage = analysis.get("entry_point_usage", {}).get(
             entry_point_name, VariableUsage()
         )
+        handler_usage = analysis.get("handler_usage")
+        if handler_usage is not None:
+            task_usage = VariableUsage()
+            task_usage.update(
+                analysis.get("entry_point_usage", {}).get(
+                    entry_point_name, VariableUsage()
+                )
+            )
+            task_usage.update(handler_usage)
         defaults = {
             name: value
             for name, value in analysis["defaults"].items()
@@ -1392,7 +1417,7 @@ class ArgumentSpecsGenerator(
         if self.collection_mode:
             if not self.validate_specs():
                 raise ValidationError(f"Validation failed for {role_name}")
-            self.save_role_specs(role_path, role_name)
+            self.save_role_specs(role_path, role_name, clear_existing=not infer)
 
         self.stats["entry_points_created"] += len(entry_names)
 

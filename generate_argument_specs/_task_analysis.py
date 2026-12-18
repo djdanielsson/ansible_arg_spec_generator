@@ -78,24 +78,47 @@ def task_file_key(path, tasks_dir):
     return relative.as_posix()
 
 
-def _static_nonempty_loop(task):
-    keys = [
+def _loop_keys(task):
+    return [
         key
         for key in task
         if key == "loop" or (isinstance(key, str) and key.startswith("with_"))
     ]
+
+
+def _loop_expression(task):
+    if "loop" in task:
+        return task.get("loop")
+    for key in _loop_keys(task):
+        return task.get(key)
+    return None
+
+
+def _static_nonempty_loop(task):
+    keys = _loop_keys(task)
     return bool(keys) and all(
         isinstance(task[key], (list, tuple)) and bool(task[key]) for key in keys
     )
 
 
+def _static_empty_loop(task):
+    keys = _loop_keys(task)
+    return any(
+        isinstance(task[key], (list, tuple, dict, str)) and not len(task[key])
+        for key in keys
+    )
+
+
 class TaskAnalyzer:
-    def __init__(self, generator, role_dir=None, *, task_root=None):
+    def __init__(self, generator, role_dir=None, *, task_root=None, tasks_dir=None):
         self.generator = generator
         self.role_dir = role_dir.resolve() if role_dir is not None else None
-        self.tasks_dir = (
-            self.role_dir / "tasks" if self.role_dir is not None else task_root
-        )
+        if tasks_dir is not None:
+            self.tasks_dir = Path(tasks_dir).resolve()
+        else:
+            self.tasks_dir = (
+                self.role_dir / "tasks" if self.role_dir is not None else task_root
+            )
         self.templates_dir = (
             self.role_dir / "templates" if self.role_dir is not None else None
         )
@@ -373,12 +396,6 @@ class TaskAnalyzer:
         if name:
             return {name} if isinstance(name, str) and name.isidentifier() else set()
 
-        # Directory options change which files contribute bindings.
-        if any(
-            key in options
-            for key in ("files_matching", "ignore_files", "extensions", "depth")
-        ):
-            return set()
         directory = "dir" in options
         source = options.get("dir") if directory else options.get("file")
         if not _literal_path(source):
@@ -393,16 +410,7 @@ class TaskAnalyzer:
             if candidate is None:
                 continue
             if directory and candidate.is_dir():
-                files = (
-                    path
-                    for path in sorted(candidate.rglob("*"))
-                    if path.is_file()
-                    and path.suffix in {".yml", ".yaml", ".json"}
-                    and not any(
-                        part.startswith(".")
-                        for part in path.relative_to(candidate).parts
-                    )
-                )
+                files = self._directory_var_files(candidate, options)
                 break
             if not directory and candidate.is_file():
                 files = (candidate,)
@@ -423,6 +431,56 @@ class TaskAnalyzer:
             if isinstance(variables, dict):
                 names.update(variables)
         return names
+
+    def _directory_var_files(self, candidate, options):
+        """Match include_vars directory options when collecting file names."""
+        matcher = None
+        files_matching = options.get("files_matching")
+        if isinstance(files_matching, str) and files_matching:
+            try:
+                matcher = re.compile(files_matching)
+            except re.error:
+                return []
+        ignore_patterns = []
+        ignore_files = options.get("ignore_files")
+        if isinstance(ignore_files, str):
+            ignore_files = ignore_files.split()
+        if isinstance(ignore_files, list):
+            for pattern in ignore_files:
+                if isinstance(pattern, str):
+                    try:
+                        ignore_patterns.append(re.compile(f"{pattern}$"))
+                    except re.error:
+                        continue
+        extensions = options.get("extensions", ["yaml", "yml", "json"])
+        if not isinstance(extensions, list) or not all(
+            isinstance(ext, str) for ext in extensions
+        ):
+            return []
+        depth = options.get("depth", 0)
+        if not isinstance(depth, int):
+            try:
+                depth = int(depth)
+            except (TypeError, ValueError):
+                depth = 0
+        files = []
+        for path in sorted(candidate.rglob("*")):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(candidate)
+            if any(part.startswith(".") for part in relative.parts):
+                continue
+            if depth and len(relative.parts) > depth:
+                continue
+            suffix = path.suffix[1:] if path.suffix.startswith(".") else ""
+            if suffix not in extensions:
+                continue
+            if matcher is not None and not matcher.search(path.name):
+                continue
+            if any(pattern.search(path.name) for pattern in ignore_patterns):
+                continue
+            files.append(path)
+        return files
 
     def analyze_tasks(
         self,
@@ -471,7 +529,7 @@ class TaskAnalyzer:
                 if key == "loop" or (isinstance(key, str) and key.startswith("with_")):
                     loop_usage.update(read(value, scope, optional))
             registered = task.get("register")
-            if task.get("loop") == [] or task.get("with_items") == []:
+            if _static_empty_loop(task):
                 if isinstance(registered, str):
                     known.add(registered)
                 continue
@@ -479,7 +537,9 @@ class TaskAnalyzer:
             control = control if isinstance(control, dict) else {}
             loop_names = tuple(
                 name
-                for name in (loop_inputs(template_expression(task.get("loop"))) or ())
+                for name in (
+                    loop_inputs(template_expression(_loop_expression(task))) or ()
+                )
                 if name in loop_usage.names and name not in local_vars
             )
             item_source = None
@@ -527,8 +587,16 @@ class TaskAnalyzer:
             body = VariableUsage()
             assigned_names = set()
             for key, value in task.items():
-                if module_name(key) == "set_fact" and isinstance(value, dict):
-                    assigned_names.update(name for name in value if name != "cacheable")
+                if module_name(key) == "set_fact":
+                    if isinstance(value, dict):
+                        set_fact_options = value
+                    elif isinstance(value, str):
+                        set_fact_options = _module_options(value, task.get("args"))
+                    else:
+                        set_fact_options = {}
+                    assigned_names.update(
+                        name for name in set_fact_options if name != "cacheable"
+                    )
                 elif module_name(key) == "include_vars":
                     assigned_names.update(self._included_var_names(value, task, path))
             post_scope = (
@@ -580,11 +648,25 @@ class TaskAnalyzer:
                                 assertion=(param == "that"),
                             )
                         )
-                elif short_name == "debug" and isinstance(value, dict):
-                    for param, argument in value.items():
-                        body.update(
-                            read(argument, scope, guarded, expression=(param == "var"))
-                        )
+                elif short_name == "debug":
+                    if isinstance(value, dict):
+                        debug_options = value
+                    elif isinstance(value, str):
+                        debug_options = _module_options(value, task.get("args"))
+                    else:
+                        debug_options = {}
+                    if debug_options:
+                        for param, argument in debug_options.items():
+                            body.update(
+                                read(
+                                    argument,
+                                    scope,
+                                    guarded,
+                                    expression=(param == "var"),
+                                )
+                            )
+                    else:
+                        body.update(read(value, scope, guarded))
                 else:
                     body.update(read(value, scope, guarded))
                 if short_name == "template" and self.templates_dir is not None:
@@ -620,8 +702,7 @@ class TaskAnalyzer:
                         field_sources,
                     )
                 )
-                if not conditional_execution:
-                    known.update(include_known)
+                known.update(include_known)
             elif local_vars and any(
                 module_name(key) in _INCLUDE_MODULES | _ROLE_INCLUDE_MODULES
                 for key in task
@@ -664,7 +745,7 @@ class TaskAnalyzer:
                     rescue_usage.required.clear()
                     rescue_usage.required_fields.clear()
                     body.update(rescue_usage)
-                    block_known.intersection_update(rescue_known)
+                    block_known.update(rescue_known)
                 body.update(
                     self.analyze_tasks(
                         task.get("always"),
@@ -678,13 +759,11 @@ class TaskAnalyzer:
                         field_sources,
                     )
                 )
-                if not conditional_execution:
-                    known.update(block_known)
+                known.update(block_known)
             # Ansible registers a result even for a task skipped by when.
             if isinstance(registered, str):
                 known.add(registered)
-            if not conditional_execution:
-                known.update(assigned_names)
+            known.update(assigned_names)
             if conditional_execution or (loop and not _static_nonempty_loop(task)):
                 body.required.clear()
                 body.required_fields = {
