@@ -78,6 +78,17 @@ def task_file_key(path, tasks_dir):
     return relative.as_posix()
 
 
+def _static_nonempty_loop(task):
+    keys = [
+        key
+        for key in task
+        if key == "loop" or (isinstance(key, str) and key.startswith("with_"))
+    ]
+    return bool(keys) and all(
+        isinstance(task[key], (list, tuple)) and bool(task[key]) for key in keys
+    )
+
+
 class TaskAnalyzer:
     def __init__(self, generator, role_dir=None, *, task_root=None):
         self.generator = generator
@@ -528,7 +539,20 @@ class TaskAnalyzer:
             for key in ("until", "changed_when", "failed_when"):
                 body.update(read(task.get(key), post_scope, guarded, expression=True))
             for key, value in control.items():
-                if key not in {"loop_var", "index_var", "label"}:
+                if key == "label":
+                    label_usage = read(value, scope, guarded)
+                    loop_roots = set(loop_names)
+                    if loop_roots:
+                        body.fields.update(
+                            path for path in label_usage.fields if path[0] in loop_roots
+                        )
+                        body.open_fields.update(
+                            path
+                            for path in label_usage.open_fields
+                            if path[0] in loop_roots
+                        )
+                    continue
+                if key not in {"loop_var", "index_var"}:
                     body.update(
                         read(value, scope, guarded, expression=(key == "break_when"))
                     )
@@ -661,9 +685,7 @@ class TaskAnalyzer:
                 known.add(registered)
             if not conditional_execution:
                 known.update(assigned_names)
-            if conditional_execution or (
-                loop and not isinstance(task.get("loop"), list)
-            ):
+            if conditional_execution or (loop and not _static_nonempty_loop(task)):
                 body.required.clear()
                 body.required_fields = {
                     path

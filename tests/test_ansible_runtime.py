@@ -57,6 +57,10 @@ CASES = {
                 msg: "{{ app_tarballs }}"
         """,
     },
+    "computed_default_override": {
+        "defaults/main.yml": 'config_path: "/etc/{{ app_name }}.conf"\n',
+        "tasks/main.yml": '- ansible.builtin.debug:\n    msg: "{{ config_path }}"\n',
+    },
     "task_vars": {"tasks/main.yml": """
         - ansible.builtin.debug:
             msg: "{{ local_value }}"
@@ -218,6 +222,7 @@ def test_generated_spec_preserves_working_role_execution(tmp_path, case):
     role_params = {
         "short_variable": {"x": "provided"},
         "curated_alias": {"legacy_name": "provided"},
+        "computed_default_override": {"config_path": "/tmp/custom.conf"},
     }
     playbook.write_text(
         yaml.safe_dump(
@@ -353,3 +358,122 @@ def test_inferred_template_fields_with_real_ansible(tmp_path, strict, item, erro
     else:
         assert result.returncode == 0, output
         assert rendered.read_text().strip() == "example https://example.test"
+
+
+def test_inferred_loop_label_fields_work_with_real_ansible(tmp_path):
+    role = tmp_path / "roles" / "labels"
+    (role / "tasks").mkdir(parents=True)
+    (role / "defaults").mkdir()
+    (role / "defaults/main.yml").write_text("items: []\n", encoding="utf-8")
+    (role / "tasks/main.yml").write_text(
+        "- ansible.builtin.debug:\n"
+        '    msg: "{{ item.id }}"\n'
+        '  loop: "{{ items }}"\n'
+        "  loop_control:\n"
+        '    label: "{{ item.name }}"\n',
+        encoding="utf-8",
+    )
+    gen = ArgumentSpecsGenerator(infer_nested_options=True)
+    gen.process_collection(str(tmp_path))
+
+    playbook = tmp_path / "playbook.yml"
+    playbook.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "hosts": "localhost",
+                    "connection": "local",
+                    "gather_facts": False,
+                    "vars": {"items": [{"id": 1, "name": "example"}]},
+                    "roles": ["labels"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env = dict(
+        os.environ,
+        ANSIBLE_LOCAL_TEMP=str(tmp_path / "controller_tmp"),
+        ANSIBLE_REMOTE_TEMP=str(tmp_path / "target_tmp"),
+        ANSIBLE_NOCOLOR="1",
+    )
+    result = subprocess.run(
+        [ANSIBLE_PLAYBOOK, "-i", "localhost,", str(playbook)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("default_source", ["existing_spec", "schema"])
+def test_strict_nested_defaults_work_with_real_ansible(tmp_path, default_source):
+    role = tmp_path / "roles" / "servers"
+    (role / "tasks").mkdir(parents=True)
+    (role / "tasks/main.yml").write_text(
+        "- ansible.builtin.debug:\n"
+        '    msg: "{{ item.name }}"\n'
+        '  loop: "{{ servers }}"\n',
+        encoding="utf-8",
+    )
+    if default_source == "existing_spec":
+        (role / "meta").mkdir()
+        (role / "meta/argument_specs.yml").write_text(
+            "argument_specs:\n"
+            "  main:\n"
+            "    options:\n"
+            "      servers:\n"
+            "        type: list\n"
+            "        elements: dict\n"
+            "        default: [{name: example, legacy: kept}]\n",
+            encoding="utf-8",
+        )
+        gen = ArgumentSpecsGenerator(infer_nested_options=True)
+    else:
+        (role / "defaults").mkdir()
+        (role / "defaults/main.yml").write_text("servers: []\n", encoding="utf-8")
+        schemas = tmp_path / "schemas"
+        schemas.mkdir()
+        (schemas / "servers.yml").write_text(
+            "argument_specs:\n"
+            "  main:\n"
+            "    options:\n"
+            "      servers:\n"
+            "        type: list\n"
+            "        elements: dict\n"
+            "        default: [{name: example, legacy: kept}]\n",
+            encoding="utf-8",
+        )
+        gen = ArgumentSpecsGenerator(infer_nested_options=True, schema_dir=schemas)
+    gen.process_collection(str(tmp_path))
+
+    playbook = tmp_path / "playbook.yml"
+    playbook.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "hosts": "localhost",
+                    "connection": "local",
+                    "gather_facts": False,
+                    "vars": {"servers": [{"name": "example", "legacy": "kept"}]},
+                    "roles": ["servers"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env = dict(
+        os.environ,
+        ANSIBLE_LOCAL_TEMP=str(tmp_path / "controller_tmp"),
+        ANSIBLE_REMOTE_TEMP=str(tmp_path / "target_tmp"),
+        ANSIBLE_NOCOLOR="1",
+    )
+    result = subprocess.run(
+        [ANSIBLE_PLAYBOOK, "-i", "localhost,", str(playbook)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

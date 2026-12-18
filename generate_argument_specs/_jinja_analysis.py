@@ -83,6 +83,14 @@ def root_name(node):
     return node.name if isinstance(node, nodes.Name) else None
 
 
+def _nonempty_literal_iterable(node):
+    if isinstance(node, (nodes.List, nodes.Tuple, nodes.Dict)):
+        return bool(node.items)
+    if isinstance(node, nodes.Const):
+        return isinstance(node.value, str) and bool(node.value)
+    return False
+
+
 def defined_guards(node, truth=True) -> Set[str]:
     """Names known to be defined when an expression has the given truth value."""
     if isinstance(node, nodes.Not):
@@ -357,15 +365,19 @@ class _UsageVisitor(NodeVisitor):
         if isinstance(node.target, nodes.Name) and path is not None:
             sources[node.target.name] = (*path, None)
         body = ([node.test] if node.test is not None else []) + node.body
-        _, required = self._visit_scoped(
+        body_required, required_fields = self._visit_scoped(
             body, bound=targets | {"loop"}, conditional=True, field_sources=sources
         )
         early_exit = next(node.find_all((nodes.Break, nodes.Continue)), None)
-        if sources and node.test is None and early_exit is None:
-            prefix = sources[node.target.name]
-            self.usage.required_fields.update(
-                field for field in required if field[: len(prefix)] == prefix
-            )
+        if node.test is None and early_exit is None:
+            if _nonempty_literal_iterable(node.iter):
+                self.usage.required.update(body_required)
+                self.usage.required_fields.update(required_fields)
+            elif sources:
+                prefix = sources[node.target.name]
+                self.usage.required_fields.update(
+                    field for field in required_fields if field[: len(prefix)] == prefix
+                )
         self._visit_scoped(node.else_, conditional=True)
 
     def visit_If(self, node, *args, **kwargs):

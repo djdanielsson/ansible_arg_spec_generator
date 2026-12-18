@@ -73,14 +73,23 @@ def _nested_schema(fields, required, open_fields, samples, examples):
 
 
 def apply_nested_fields(
-    spec, fields, required, open_fields, known_value, examples, strict
+    spec,
+    fields,
+    required,
+    open_fields,
+    known_value,
+    examples,
+    strict,
+    extra_samples=(),
 ):
     """Keep mappings open unless the caller requests strict inferred validation."""
     if not fields or spec.options:
         return
     if strict:
         # A null default is not evidence against a mapped input.
-        samples = [known_value] if known_value is not None else []
+        samples = [
+            value for value in (known_value, *extra_samples) if value is not None
+        ]
         kind, options = _nested_schema(fields, required, open_fields, samples, examples)
         if (
             options

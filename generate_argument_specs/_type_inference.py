@@ -59,7 +59,7 @@ class TypeInferenceMixin:
             arg_type = (
                 expression_type(expression) or "raw"
                 if expression is not None
-                else "str"
+                else self._infer_string_type(name, value)
             )
         elif isinstance(value, str):
             arg_type = self._infer_string_type(name, value)

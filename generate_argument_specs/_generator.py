@@ -840,7 +840,8 @@ class ArgumentSpecsGenerator(
             potentially_undefined.update(unsafe)
             vaulted.update(encrypted)
         analysis["default_usages"] = default_usages
-        analysis["unsafe_defaults"] = potentially_undefined | vaulted
+        analysis["unsafe_defaults"] = potentially_undefined
+        analysis["vaulted_defaults"] = vaulted
 
     def _determine_entry_points(
         self, task_files: List[Path], all_included_files: set, analysis: Dict[str, Any]
@@ -1274,6 +1275,8 @@ class ArgumentSpecsGenerator(
                 or "options" in existing_options[name]
             ):
                 continue
+            existing_opt = existing_options.get(name, {})
+            existing_default = existing_opt.get("default")
             apply_nested_fields(
                 spec,
                 fields,
@@ -1282,15 +1285,25 @@ class ArgumentSpecsGenerator(
                 self._lookup_known_value(name, analysis),
                 analysis.get("examples", {}).get(name, ()),
                 self.infer_nested_options,
+                extra_samples=(
+                    (existing_default,) if existing_default is not None else ()
+                ),
             )
 
-        # Ansible eagerly resolves values of declared options during validation.
-        # An inferred option would require Vault access even when the role never
-        # consumes that variable. Keep explicitly curated options.
+        # Ansible eagerly resolves declared option values from task vars during
+        # validation. Omit vault-backed options, and omit unsafe computed defaults
+        # that are only referenced conditionally (skipped tasks must not evaluate
+        # them); keep unconditionally used options declarable without a default so
+        # callers can still override them as role parameters.
+        unsafe_defaults = analysis.get("unsafe_defaults", ())
         for values in (analysis["defaults"], analysis["vars"]):
             for name, value in values.items():
-                if name not in existing_options and (
-                    contains_vault(value) or name in analysis.get("unsafe_defaults", ())
+                if name in existing_options:
+                    continue
+                if (
+                    contains_vault(value)
+                    or name in analysis.get("vaulted_defaults", ())
+                    or (name in unsafe_defaults and name not in task_usage.required)
                 ):
                     entry_point.options.pop(name, None)
 
@@ -1315,13 +1328,29 @@ class ArgumentSpecsGenerator(
         if infer:
             for key, schema_entry in schema_specs.items():
                 existing = existing_specs.get(key, {})
+                existing_options = existing.get("options", {})
+                schema_options = schema_entry.get("options", {})
+                merged_options = {}
+                for option_name in (*existing_options, *schema_options):
+                    existing_option = existing_options.get(option_name)
+                    schema_option = schema_options.get(option_name)
+                    if isinstance(existing_option, dict) and isinstance(
+                        schema_option, dict
+                    ):
+                        merged_options[option_name] = {
+                            **existing_option,
+                            **schema_option,
+                        }
+                    else:
+                        merged_options[option_name] = (
+                            schema_option
+                            if schema_option is not None
+                            else existing_option
+                        )
                 existing_specs[key] = {
                     **existing,
                     **schema_entry,
-                    "options": {
-                        **existing.get("options", {}),
-                        **schema_entry.get("options", {}),
-                    },
+                    "options": merged_options,
                 }
         else:
             existing_specs = schema_specs

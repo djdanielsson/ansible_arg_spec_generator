@@ -398,3 +398,187 @@ def test_aliased_task_loops_infer_fields_for_both_inputs(tmp_path, loop_expressi
         assert spec.options["organization"].type == "raw"
         assert spec.options["organization"].options is None
         assert not spec.required
+
+
+def test_unsafe_computed_default_option_remains_declarable_without_default(tmp_path):
+    write_files(
+        tmp_path,
+        {
+            "roles/demo/defaults/main.yml": 'config_path: "/etc/{{ app_name }}.conf"\n',
+            "roles/demo/tasks/main.yml": '- ansible.builtin.debug: {msg: "{{ config_path }}"}\n',
+        },
+    )
+    gen = ArgumentSpecsGenerator()
+    gen.process_collection(str(tmp_path))
+    options = yaml.safe_load(
+        (tmp_path / "roles/demo/meta/argument_specs.yml").read_text()
+    )["argument_specs"]["main"]["options"]
+    assert "config_path" in options
+    assert "default" not in options["config_path"]
+    assert options["config_path"]["type"] == "path"
+
+
+@pytest.mark.parametrize("default_source", ["existing_spec", "schema"])
+def test_strict_nested_options_include_keys_from_existing_defaults(
+    tmp_path, default_source
+):
+    files = {
+        "roles/demo/tasks/main.yml": """
+            - ansible.builtin.debug:
+                msg: "{{ item.name }}"
+              loop: "{{ servers }}"
+        """,
+    }
+    if default_source == "existing_spec":
+        files["roles/demo/meta/argument_specs.yml"] = """
+            argument_specs:
+              main:
+                options:
+                  servers:
+                    type: list
+                    elements: dict
+                    default: [{name: a, legacy: b}]
+        """
+    else:
+        files["roles/demo/defaults/main.yml"] = "servers: []\n"
+    write_files(tmp_path, files)
+    schema_dir = None
+    if default_source == "schema":
+        schema_dir = tmp_path / "schemas"
+        schema_dir.mkdir()
+        (schema_dir / "demo.yml").write_text(
+            dedent("""
+                argument_specs:
+                  main:
+                    options:
+                      servers:
+                        type: list
+                        elements: dict
+                        default: [{name: a, legacy: b}]
+                """),
+            encoding="utf-8",
+        )
+    gen = ArgumentSpecsGenerator(infer_nested_options=True, schema_dir=schema_dir)
+    gen.process_collection(str(tmp_path))
+    options = yaml.safe_load(
+        (tmp_path / "roles/demo/meta/argument_specs.yml").read_text()
+    )["argument_specs"]["main"]["options"]
+    assert options["servers"]["default"] == [{"name": "a", "legacy": "b"}]
+    assert set(options["servers"]["options"]) == {"name", "legacy"}
+    assert options["servers"]["options"]["name"]["required"]
+    assert "required" not in options["servers"]["options"]["legacy"]
+
+
+def test_loop_control_label_fields_are_optional_nested_options(tmp_path):
+    write_files(
+        tmp_path,
+        {
+            "roles/demo/defaults/main.yml": "items: []\n",
+            "roles/demo/tasks/main.yml": """
+                - ansible.builtin.debug:
+                    msg: "{{ item.id }}"
+                  loop: "{{ items }}"
+                  loop_control:
+                    label: "{{ item.name }}-{{ display_only }}"
+            """,
+        },
+    )
+    gen = ArgumentSpecsGenerator(infer_nested_options=True)
+    gen.process_collection(str(tmp_path))
+    options = gen.entry_points["main"].options
+    assert "display_only" not in options
+    assert set(options["items"].options) == {"id", "name"}
+    assert options["items"].options["id"].required
+    assert not options["items"].options["name"].required
+
+
+def test_schema_merge_preserves_existing_option_metadata(tmp_path):
+    write_files(
+        tmp_path,
+        {
+            "roles/demo/defaults/main.yml": "servers: []\n",
+            "roles/demo/tasks/main.yml": '- ansible.builtin.debug: {msg: "{{ servers }}"}\n',
+            "roles/demo/meta/argument_specs.yml": """
+                argument_specs:
+                  main:
+                    options:
+                      servers:
+                        type: list
+                        description: Curated description
+                        choices: [a]
+                        version_added: "1.0.0"
+            """,
+        },
+    )
+    schema_dir = tmp_path / "schemas"
+    schema_dir.mkdir()
+    (schema_dir / "demo.yml").write_text(
+        dedent("""
+            argument_specs:
+              main:
+                options:
+                  servers:
+                    default: [a]
+            """),
+        encoding="utf-8",
+    )
+    gen = ArgumentSpecsGenerator(schema_dir=schema_dir)
+    gen.process_collection(str(tmp_path))
+    options = yaml.safe_load(
+        (tmp_path / "roles/demo/meta/argument_specs.yml").read_text()
+    )["argument_specs"]["main"]["options"]
+    assert options["servers"]["description"] == "Curated description"
+    assert options["servers"]["choices"] == ["a"]
+    assert options["servers"]["version_added"] == "1.0.0"
+    assert options["servers"]["default"] == ["a"]
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"roles/demo/tasks/main.yml": """
+                - ansible.builtin.debug:
+                    msg: "{{ needed }} {{ item }}"
+                  with_items: [alpha, beta]
+            """},
+        {
+            "roles/demo/tasks/main.yml": """
+                - ansible.builtin.template:
+                    src: app.j2
+                    dest: /workspace/example.conf
+            """,
+            "roles/demo/templates/app.j2": (
+                "{% for value in ['alpha', 'beta'] %}{{ needed }}{% endfor %}"
+            ),
+        },
+    ],
+    ids=["static_with_items", "literal_template_for"],
+)
+def test_statically_nonempty_loops_keep_required_body_inputs(tmp_path, files):
+    write_files(tmp_path, files)
+    gen = ArgumentSpecsGenerator()
+    gen.process_collection(str(tmp_path))
+    options = yaml.safe_load(
+        (tmp_path / "roles/demo/meta/argument_specs.yml").read_text()
+    )["argument_specs"]["main"]["options"]
+    assert options["needed"]["required"] is True
+
+
+def test_partial_template_path_default_uses_path_inference(tmp_path):
+    write_files(
+        tmp_path,
+        {
+            "roles/demo/defaults/main.yml": """
+                app_name: demo
+                config_path: "/etc/{{ app_name }}.conf"
+            """,
+            "roles/demo/tasks/main.yml": '- ansible.builtin.debug: {msg: "{{ config_path }}"}\n',
+        },
+    )
+    gen = ArgumentSpecsGenerator()
+    gen.process_collection(str(tmp_path))
+    options = yaml.safe_load(
+        (tmp_path / "roles/demo/meta/argument_specs.yml").read_text()
+    )["argument_specs"]["main"]["options"]
+    assert options["config_path"]["type"] == "path"
+    assert "default" not in options["config_path"]
