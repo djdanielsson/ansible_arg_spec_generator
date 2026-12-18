@@ -121,10 +121,11 @@ def update_pyproject_toml(target_versions: List[str]) -> bool:
     inner_content = classifier_match.group(1)
 
     # Preserve any classifiers that are not Python version declarations
+    version_classifier = re.compile(r'^"Programming Language :: Python :: 3\.\d+",?$')
     other_classifiers = [
         line.strip()
         for line in inner_content.strip().split("\n")
-        if "Programming Language :: Python ::" not in line and line.strip()
+        if line.strip() and not version_classifier.match(line.strip())
     ]
 
     # Generate the new, sorted list of Python version classifiers

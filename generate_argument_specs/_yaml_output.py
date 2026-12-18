@@ -104,12 +104,33 @@ class YamlOutputMixin:
             )
         return output
 
-    def save_role_specs(self, role_path: str, role_name: str = None):
+    def save_role_specs(
+        self,
+        role_path: str,
+        role_name: str = None,
+        *,
+        clear_existing: bool = False,
+    ):
         """Save argument specs for a single role"""
         if role_name is None:
             role_name = Path(role_path).name
 
         if not self.entry_points:
+            if clear_existing and dedicated_specs_path(Path(role_path)) is not None:
+                output_file = self.role_specs_output_path(role_path)
+                if self.dry_run:
+                    self.log_verbose(f"Dry run: would clear specs at {output_file}")
+                    return
+                yaml_content = self.generate_yaml()
+                try:
+                    self._write_specs(output_file, yaml_content)
+                except (OSError, UnicodeError) as error:
+                    raise ConfigError(
+                        f"Could not save specs to {output_file}: {error}"
+                    ) from error
+                self._role_specs[role_name] = yaml_content
+                self.log_verbose(f"Cleared argument specs at: {output_file}")
+                return
             self.log_verbose(f"No entry points found for role {role_name}")
             return
 

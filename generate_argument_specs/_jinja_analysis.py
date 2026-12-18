@@ -434,13 +434,12 @@ class _UsageVisitor(NodeVisitor):
     def visit_Macro(self, node, *args, **kwargs):
         self.bound.add(node.name)
         self.field_sources.pop(node.name, None)
-        required, _ = self._visit_scoped(
+        self._visit_scoped(
             list(node.defaults) + node.body,
             bound={arg.name for arg in node.args} | {"varargs", "kwargs", "caller"},
             conditional=True,
         )
         # A macro definition does not guarantee its field reads will execute.
-        self.usage.required.update(required)
 
     def visit_CallBlock(self, node, *args, **kwargs):
         self.visit(node.call)
